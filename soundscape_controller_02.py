@@ -76,7 +76,7 @@ class LowPassAudioEngine:
     M2_MIN_BEEP_RATE = 2.0   # Hz (slow deliberate pings)
     M2_MAX_BEEP_RATE = 22.0  # Hz (fast scientific data stream)
 
-    S_AND_H_PITCHES = np.array([
+    S_AND_H_PITCHES = (
         220.00,  # A3
         261.63,  # C4
         293.66,  # D4
@@ -93,7 +93,7 @@ class LowPassAudioEngine:
         1318.51, # E6
         1567.98, # G6
         1760.00, # A6
-    ], dtype=np.float32)
+    )
 
     def __init__(self, audio_path: Optional[str] = None, block_size: int = 1024):
         self.block_size = block_size
