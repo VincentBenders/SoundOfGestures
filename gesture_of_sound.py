@@ -1,18 +1,21 @@
 """
-Gesture of Sound: camera-controlled dual-mode soundscape (single file)
+Gesture of Sound: camera-controlled seven-mode soundscape (single file)
 
-A webcam tracks one person with MediaPipe Pose. Their position drives a looping
-audio file in real time, and their dance style can switch the sound mode.
+A webcam tracks one person with MediaPipe Pose. Their position in the frame
+drives a looping audio file in real time, and their dance style can switch
+the sound mode automatically.
 
-Audio modes:
-  MODE 1 (Ambient Drone + Flutter)
-    Y: 4-pole low-pass cutoff (80 Hz deep rumble -> 8 kHz bright) + make-up gain
-    X: rhythmic flutter (0 = smooth drone -> 15 Hz pulsing)
-  MODE 2 (Sample & Hold computer beeps)
-    Y: beep timbre (warm wood <-> pure sine <-> sharp/crystalline)
-    X: beep trigger rate (2 Hz slow pings -> 22 Hz fast data stream)
+Camera -> sound mapping (X = left/right, Y = size/closeness or height):
+  1  Drone + Flutter   Y: low-pass cutoff (80 Hz -> 8 kHz)   X: flutter (smooth -> 15 Hz)
+  2  S&H Beeps         Y: timbre (warm wood <-> sine <-> sharp)   X: beep rate (2 -> 22 Hz)
+  3  Volume            Y: master volume (0 -> 100 %)
+  4  Panning           X: stereo pan (L <-> R)
+  5  Tape Pitch        Y: varispeed pitch + speed (-12 st -> +12 st)
+  6  Pitch + Speed     Y: pitch (-12 -> +12 st)   X: speed (0.5x -> 2x), via phase vocoder
+  7  Reverb            Y: dry -> hall -> cathedral
 
-Controls: [M] mode  [B] Y source  [D] auto-dance  [S] skeleton  [Q]/Esc quit
+Keys: [1-7] pick mode  [M] next mode  [V] mute  [B] Y source
+      [D] auto-dance   [S] skeleton   [Q]/Esc quit
 """
 
 import argparse
@@ -23,7 +26,7 @@ import random
 import threading
 import time
 import urllib.request
-from typing import Optional, Tuple
+from typing import Dict, Optional
 
 import cv2
 import mediapipe as mp
@@ -69,26 +72,41 @@ PREFERRED_AUDIO = (
     "Forest.flac", "Drums.wav", "Harmony.mp3", "Techno.wav",
 )
 
+# Mode number -> (name, what the camera controls)
+MODE_INFO = {
+    1: ("Drone + Flutter", "Y: filter  X: flutter"),
+    2: ("S&H Beeps", "Y: timbre  X: beep rate"),
+    3: ("Volume", "Y: volume"),
+    4: ("Panning", "X: left/right pan"),
+    5: ("Tape Pitch", "Y: pitch + speed"),
+    6: ("Pitch + Speed", "Y: pitch  X: speed"),
+    7: ("Reverb", "Y: reverb amount"),
+}
+NUM_MODES = len(MODE_INFO)
+
 
 # ==============================================================================
 # AUDIO ENGINE
 # ==============================================================================
 
 class AudioEngine:
-    """Streams a looping audio file through one of two switchable modes."""
+    """Streams a looping audio file through one of seven switchable modes."""
 
     MODE_AMBIENT_FLUTTER = 1
     MODE_SAMPLE_AND_HOLD = 2
+    MODE_VOLUME = 3
+    MODE_PANNING = 4
+    MODE_PITCH = 5
+    MODE_PITCH_SPEED = 6
+    MODE_REVERB = 7
 
-    # Mode 1
+    # Modes 1-2: filter / flutter / beeps
     MIN_LP_FREQ = 80.0
     MAX_LP_FREQ = 8000.0
     MIN_FLUTTER_RATE = 1.5
     MAX_FLUTTER_RATE = 15.0
     GAIN_BOOST_MAX = 3.2
     FILTER_ORDER = 4  # 4-pole (-24 dB/oct)
-
-    # Mode 2
     M2_MIN_BEEP_RATE = 2.0
     M2_MAX_BEEP_RATE = 22.0
     PITCHES = np.array([
@@ -96,9 +114,20 @@ class AudioEngine:
         659.25, 783.99, 880.00, 1046.50, 1174.66, 1318.51, 1567.98, 1760.00,
     ], dtype=np.float32)
 
-    # Input smoothing (exponential moving average)
+    # Mode 6: phase vocoder
+    PV_FFT_SIZE = 2048  # analysis window (~42 ms @ 48 kHz)
+    PV_HOP_SYNTH = 512  # 4x Hann overlap-add (constant gain 1.5)
+
+    # Mode 7: stereo comb reverb (prime delays, all > block_size so it's vectorized)
+    REVERB_DELAYS_L = (1117, 1361, 1559, 1783, 2027, 2293)
+    REVERB_DELAYS_R = (1153, 1399, 1597, 1823, 2069, 2339)
+
+    # Input smoothing for modes 1-2 (exponential moving average)
     SMOOTHING_PREV = 0.85
     SMOOTHING_NEW = 0.15
+
+    # Time constant for the smoothed volume / pan / pitch / speed / reverb / mute
+    PARAM_TAU = 0.045
 
     def __init__(self, audio_path: Optional[str] = None, block_size: int = 1024):
         self.block_size = block_size
@@ -115,8 +144,25 @@ class AudioEngine:
         self.stream: Optional[sd.OutputStream] = None
         self._lock = threading.Lock()
         self._playhead = 0
+        self._float_playhead = 0.0  # fractional playhead used by modes 5-6
 
-        # Control state (x starts at 0 so flutter is OFF)
+        # Normalized [0..1] parameters for modes 3-7
+        self.params: Dict[str, float] = {
+            "volume": 1.0,  # 0 = silent, 1 = full
+            "pan": 0.5,  # 0 = hard left, 0.5 = center, 1 = hard right
+            "pitch": 0.5,  # 0 = -12 st, 0.5 = 0 st, 1 = +12 st
+            "speed": 0.5,  # 0 = 0.5x, 0.5 = 1x, 1 = 2x (mode 6)
+            "reverb": 0.0,  # 0 = dry, 1 = cathedral
+        }
+        self.muted = False
+        self._mute_gain = 1.0
+        self._current_volume_gain = 1.0
+        self._current_pan = 0.5
+        self._current_pitch_st = 0.0
+        self._current_speed_ratio = 1.0
+        self._current_reverb = 0.0
+
+        # Modes 1-2 control state (x starts at 0 so flutter is OFF)
         self.smooth_y = 0.5
         self.smooth_x = 0.0
 
@@ -127,7 +173,7 @@ class AudioEngine:
             btype="low", fs=self.sample_rate, output="sos",
         )
         zi = signal.sosfilt_zi(self._lp_sos)
-        self._lp_zi = np.repeat(zi[:, np.newaxis, :], self.channels, axis=1)
+        self._lp_zi = np.repeat(zi[:, :, np.newaxis], self.channels, axis=2)  # (sections, 2, channels)
         self._flutter_phase = 0.0
 
         # Mode 2 state
@@ -142,6 +188,20 @@ class AudioEngine:
         self._beep_env = 0.0
         self._beep_attack_phase = 0
         self._current_beep_pitch = float(self.PITCHES[5])  # 440 Hz
+
+        # Mode 6 state (phase vocoder)
+        self._pv_win = signal.windows.hann(self.PV_FFT_SIZE, sym=False).astype(np.float32)
+        self._pv_omega = (2.0 * np.pi * np.arange(self.PV_FFT_SIZE // 2 + 1, dtype=np.float64)
+                          / float(self.PV_FFT_SIZE))
+        self._reset_pv()
+
+        # Mode 7 state (reverb)
+        self._rev_bufs_l = [np.zeros(d, dtype=np.float32) for d in self.REVERB_DELAYS_L]
+        self._rev_bufs_r = [np.zeros(d, dtype=np.float32) for d in self.REVERB_DELAYS_R]
+        self._rev_idx_l = [0] * len(self.REVERB_DELAYS_L)
+        self._rev_idx_r = [0] * len(self.REVERB_DELAYS_R)
+        self._rev_damp_sos = signal.butter(1, 4200.0, btype="low", fs=self.sample_rate, output="sos")
+        self._rev_damp_zi = np.zeros((self._rev_damp_sos.shape[0], 2, 2), dtype=np.float32)
 
     # --- file handling -------------------------------------------------------
     @staticmethod
@@ -167,6 +227,27 @@ class AudioEngine:
 
         raise FileNotFoundError("No audio file found in 'audio/' or the script folder.")
 
+    # --- state resets --------------------------------------------------------
+    def _reset_pv(self) -> None:
+        bins = self.PV_FFT_SIZE // 2 + 1
+        self._pv_prev_phase = np.zeros((bins, self.channels), dtype=np.float64)
+        self._pv_prev_mag = np.zeros((bins, self.channels), dtype=np.float64)
+        self._pv_sum_phase = np.zeros((bins, self.channels), dtype=np.float64)
+        self._pv_avg_flux = 0.0
+        self._pv_ola = np.zeros((self.PV_FFT_SIZE, self.channels), dtype=np.float32)
+        self._pv_ready = np.zeros((0, self.channels), dtype=np.float32)
+        self._pv_read_pos = 0.0
+        self._pv_frac_accum = 0.0
+        self._pv_last_ha = self.PV_HOP_SYNTH
+        self._pv_initialized = False
+
+    def _reset_reverb(self) -> None:
+        for b in self._rev_bufs_l + self._rev_bufs_r:
+            b.fill(0.0)
+        self._rev_idx_l = [0] * len(self._rev_bufs_l)
+        self._rev_idx_r = [0] * len(self._rev_bufs_r)
+        self._rev_damp_zi.fill(0.0)
+
     # --- control mappings ----------------------------------------------------
     @staticmethod
     def _clamp(v: float) -> float:
@@ -185,21 +266,53 @@ class AudioEngine:
         return float(self.M2_MIN_BEEP_RATE
                      + self._clamp(v) ** 1.2 * (self.M2_MAX_BEEP_RATE - self.M2_MIN_BEEP_RATE))
 
+    def _approach(self, current: float, target: float, frames: int,
+                  tau: Optional[float] = None, eps: float = 1e-4) -> float:
+        """One-pole smoothing of `current` toward `target` over a block of `frames`."""
+        tau = self.PARAM_TAU if tau is None else tau
+        alpha = 1.0 - math.exp(-frames / (float(self.sample_rate) * tau))
+        new = current + (target - current) * alpha
+        return target if abs(target - new) < eps else new
+
     # --- public API ----------------------------------------------------------
     def set_mode(self, mode: int) -> None:
-        if mode in (self.MODE_AMBIENT_FLUTTER, self.MODE_SAMPLE_AND_HOLD):
-            with self._lock:
-                self.active_mode = mode
+        if mode not in MODE_INFO:
+            return
+        with self._lock:
+            was_float = self.active_mode in (self.MODE_PITCH, self.MODE_PITCH_SPEED)
+            now_float = mode in (self.MODE_PITCH, self.MODE_PITCH_SPEED)
+            if now_float and not was_float:
+                self._float_playhead = float(self._playhead)
+                self._reset_pv()
+            elif mode == self.MODE_PITCH_SPEED and self.active_mode != self.MODE_PITCH_SPEED:
+                self._reset_pv()
+            elif was_float and not now_float:
+                self._playhead = int(self._float_playhead) % max(1, self.total_frames)
+            if mode == self.MODE_REVERB and self.active_mode != self.MODE_REVERB:
+                self._reset_reverb()
+            self.active_mode = mode
 
     def toggle_mode(self) -> int:
-        new = (self.MODE_SAMPLE_AND_HOLD
-               if self.active_mode == self.MODE_AMBIENT_FLUTTER
-               else self.MODE_AMBIENT_FLUTTER)
+        """Cycle 1 -> 2 -> ... -> 7 -> 1."""
+        new = (self.active_mode % NUM_MODES) + 1
         self.set_mode(new)
         return new
 
+    def set_params(self, updates: Dict[str, float]) -> None:
+        """Thread-safe update of named [0..1] parameters (volume/pan/pitch/speed/reverb)."""
+        with self._lock:
+            for key, val in updates.items():
+                if key in self.params:
+                    self.params[key] = self._clamp(val)
+
+    def toggle_mute(self) -> bool:
+        """Smoothly mute/unmute in every mode."""
+        with self._lock:
+            self.muted = not self.muted
+            return self.muted
+
     def update_filter(self, norm_y: float, norm_x: float = 0.0) -> None:
-        """Thread-safe update from normalized [0..1] coordinates, with smoothing."""
+        """Modes 1-2: thread-safe update from normalized coordinates, with smoothing."""
         y, x = self._clamp(norm_y), self._clamp(norm_x)
         sm_y = self.smooth_y * self.SMOOTHING_PREV + y * self.SMOOTHING_NEW
         sm_x = self.smooth_x * self.SMOOTHING_PREV + x * self.SMOOTHING_NEW
@@ -215,6 +328,22 @@ class AudioEngine:
             self.beep_rate_hz = self._calc_m2_beep_rate(sm_x)
             self._lp_sos = new_lp
             self._sh_sos = new_sh
+
+    def apply_control(self, norm_y: float, norm_x: float) -> None:
+        """Route camera X/Y (both 0..1) to whatever the active mode listens to."""
+        mode = self.active_mode
+        if mode in (self.MODE_AMBIENT_FLUTTER, self.MODE_SAMPLE_AND_HOLD):
+            self.update_filter(norm_y, norm_x)
+        elif mode == self.MODE_VOLUME:
+            self.set_params({"volume": norm_y})
+        elif mode == self.MODE_PANNING:
+            self.set_params({"pan": norm_x})
+        elif mode == self.MODE_PITCH:
+            self.set_params({"pitch": norm_y})
+        elif mode == self.MODE_PITCH_SPEED:
+            self.set_params({"pitch": norm_y, "speed": norm_x})
+        else:  # MODE_REVERB
+            self.set_params({"reverb": norm_y})
 
     def start(self) -> None:
         if self.is_running:
@@ -250,14 +379,34 @@ class AudioEngine:
 
     def _audio_callback(self, outdata, frames, time_info, status):
         with self._lock:
-            chunk = self._read_loop(frames)
-            if self.active_mode == self.MODE_AMBIENT_FLUTTER:
-                out = self._render_mode1(chunk, frames)
+            mode = self.active_mode
+            if mode == self.MODE_PITCH:
+                out = self._render_pitch(frames)
+            elif mode == self.MODE_PITCH_SPEED:
+                out = self._render_pitch_speed(frames)
             else:
-                out = self._render_mode2(chunk, frames)
+                chunk = self._read_loop(frames)
+                if mode == self.MODE_AMBIENT_FLUTTER:
+                    out = self._render_flutter(chunk, frames)
+                elif mode == self.MODE_SAMPLE_AND_HOLD:
+                    out = self._render_beeps(chunk, frames)
+                elif mode == self.MODE_VOLUME:
+                    out = self._render_volume(chunk, frames)
+                elif mode == self.MODE_PANNING:
+                    out = self._render_pan(chunk, frames)
+                else:
+                    out = self._render_reverb(chunk, frames)
+
+            # Global mute (smooth, so there are no clicks), applied in every mode
+            start = self._mute_gain
+            end = self._approach(start, 0.0 if self.muted else 1.0, frames)
+            self._mute_gain = end
+            if start != 1.0 or end != 1.0:
+                out = out * np.linspace(start, end, frames, dtype=np.float32)[:, np.newaxis]
         outdata[:] = out
 
-    def _render_mode1(self, chunk: np.ndarray, frames: int) -> np.ndarray:
+    # Mode 1 ------------------------------------------------------------------
+    def _render_flutter(self, chunk: np.ndarray, frames: int) -> np.ndarray:
         """4-pole low-pass + make-up gain + depth-modulated flutter gate."""
         filtered, self._lp_zi = signal.sosfilt(self._lp_sos, chunk, axis=0, zi=self._lp_zi)
         out = filtered * self.current_gain
@@ -278,7 +427,8 @@ class AudioEngine:
             self._flutter_phase = 0.0
         return out
 
-    def _render_mode2(self, chunk: np.ndarray, frames: int) -> np.ndarray:
+    # Mode 2 ------------------------------------------------------------------
+    def _render_beeps(self, chunk: np.ndarray, frames: int) -> np.ndarray:
         """Filtered ambient bed + sample-and-hold beeps (timbre set by Y)."""
         sr = float(self.sample_rate)
         sm_y = self.smooth_y
@@ -346,6 +496,202 @@ class AudioEngine:
         self._current_beep_pitch = pitch
 
         return bed + np.repeat(beeps, self.channels, axis=1) * 0.45
+
+    # Mode 3 ------------------------------------------------------------------
+    def _render_volume(self, chunk: np.ndarray, frames: int) -> np.ndarray:
+        start = self._current_volume_gain
+        end = self._approach(start, self.params["volume"] ** 2.0, frames)
+        self._current_volume_gain = end
+        return chunk * np.linspace(start, end, frames, dtype=np.float32)[:, np.newaxis]
+
+    # Mode 4 ------------------------------------------------------------------
+    def _render_pan(self, chunk: np.ndarray, frames: int) -> np.ndarray:
+        out = chunk.copy()
+        if self.channels >= 2:
+            start = self._current_pan
+            end = self._approach(start, self.params["pan"], frames)
+            self._current_pan = end
+            ramp = np.linspace(start, end, frames, dtype=np.float32)
+            out[:, 0] *= np.sqrt(np.clip(2.0 * (1.0 - ramp), 0.0, 1.0))
+            out[:, 1] *= np.sqrt(np.clip(2.0 * ramp, 0.0, 1.0))
+        return out
+
+    # Mode 5 ------------------------------------------------------------------
+    def _render_pitch(self, frames: int) -> np.ndarray:
+        """Varispeed tape: pitch and speed change together (-12..+12 semitones)."""
+        target_st = (self.params["pitch"] - 0.5) * 24.0
+        start_st = self._current_pitch_st
+        end_st = self._approach(start_st, target_st, frames, eps=1e-3)
+        self._current_pitch_st = end_st
+
+        st_ramp = np.linspace(start_st, end_st, frames, dtype=np.float64)
+        ratios = np.power(2.0, st_ramp / 12.0)
+        offsets = np.cumsum(ratios) - ratios[0]
+        positions = (self._float_playhead + offsets) % float(self.total_frames)
+        self._float_playhead = float((self._float_playhead + np.sum(ratios)) % float(self.total_frames))
+        self._playhead = int(self._float_playhead) % self.total_frames
+
+        # Vectorized linear interpolation with seamless loop wrap
+        idx0 = np.floor(positions).astype(np.int64) % self.total_frames
+        idx1 = (idx0 + 1) % self.total_frames
+        frac = (positions - np.floor(positions)).astype(np.float32)[:, np.newaxis]
+        return self.audio_data[idx0] * (1.0 - frac) + self.audio_data[idx1] * frac
+
+    # Mode 6 ------------------------------------------------------------------
+    def _render_pitch_speed(self, frames: int) -> np.ndarray:
+        """
+        Independent pitch (Y) + speed (X).
+        1. A streaming phase vocoder time-stretches by (speed / pitch_ratio) at the original pitch.
+        2. A resampler reads the vocoder output at pitch_ratio -> exact target pitch and speed.
+        """
+        target_st = (self.params["pitch"] - 0.5) * 24.0
+        target_speed = 2.0 ** ((self.params["speed"] - 0.5) * 2.0)  # 0.5x .. 1x .. 2x
+
+        end_st = self._approach(self._current_pitch_st, target_st, frames, eps=1e-3)
+        self._current_pitch_st = end_st
+        end_speed = self._approach(self._current_speed_ratio, target_speed, frames, eps=1e-3)
+        self._current_speed_ratio = end_speed
+
+        pitch_ratio = 2.0 ** (end_st / 12.0)
+        N = self.PV_FFT_SIZE
+        Hs = self.PV_HOP_SYNTH
+        Ha = Hs * (end_speed / pitch_ratio)
+        tot = self.total_frames
+
+        # Produce enough vocoder frames to resample `frames` samples at `pitch_ratio`
+        needed = int(math.ceil(self._pv_read_pos + frames * pitch_ratio)) + 2
+        produced = []
+        have = len(self._pv_ready)
+        cur_idx = int(self._float_playhead) % tot
+        # Anti-aliasing cutoff bin when pitching up (prevents HF foldback noise)
+        nyq_bin = int((N // 2) / pitch_ratio * 0.90) if pitch_ratio > 1.0 else (N // 2 + 1)
+
+        while have < needed:
+            idx = (cur_idx + np.arange(N)) % tot
+            spec = np.fft.rfft(self.audio_data[idx] * self._pv_win[:, np.newaxis], axis=0)
+            mag = np.abs(spec)
+            phase = np.angle(spec)
+            if nyq_bin < len(mag):
+                mag[nyq_bin:] = 0.0
+
+            if not self._pv_initialized:
+                self._pv_sum_phase = phase.copy()
+                self._pv_prev_phase = phase
+                self._pv_prev_mag = mag
+                self._pv_avg_flux = 0.0
+                self._pv_initialized = True
+            else:
+                # Transient detection: keep sharp attacks crisp instead of smearing them
+                flux = float(np.sum(np.maximum(0.0, mag - self._pv_prev_mag)))
+                self._pv_avg_flux = 0.90 * self._pv_avg_flux + 0.10 * flux
+                is_transient = (self._pv_avg_flux > 1e-6) and (flux > 2.2 * self._pv_avg_flux)
+
+                if is_transient:
+                    self._pv_sum_phase = phase.copy()
+                else:
+                    # Identity phase locking (Laroche & Dolson): lock bins to spectral peaks
+                    actual_ha = float(max(1, self._pv_last_ha))
+                    dphi = phase - self._pv_prev_phase - self._pv_omega[:, np.newaxis] * actual_ha
+                    dphi = dphi - 2.0 * np.pi * np.round(dphi / (2.0 * np.pi))
+                    true_freq = self._pv_omega[:, np.newaxis] + dphi / actual_ha
+
+                    m_mono = np.mean(mag, axis=1)
+                    peaks = np.zeros(len(m_mono), dtype=bool)
+                    peaks[1:-1] = (m_mono[1:-1] >= m_mono[:-2]) & (m_mono[1:-1] >= m_mono[2:])
+                    peak_idx = np.flatnonzero(peaks)
+                    if len(peak_idx) > 0:
+                        self._pv_sum_phase[peak_idx] += true_freq[peak_idx] * Hs
+                        rot = self._pv_sum_phase[peak_idx] - phase[peak_idx]
+                        bins = np.arange(len(m_mono))
+                        pos_p = np.clip(np.searchsorted(peak_idx, bins), 0, len(peak_idx) - 1)
+                        prev_p = np.clip(pos_p - 1, 0, len(peak_idx) - 1)
+                        choose_prev = np.abs(bins - peak_idx[prev_p]) < np.abs(bins - peak_idx[pos_p])
+                        nearest = np.where(choose_prev, prev_p, pos_p)
+                        self._pv_sum_phase = phase + rot[nearest]
+                    else:
+                        self._pv_sum_phase += true_freq * Hs
+
+                self._pv_prev_phase = phase
+                self._pv_prev_mag = mag
+
+            synth = np.fft.irfft(mag * np.exp(1j * self._pv_sum_phase), n=N, axis=0).astype(np.float32)
+            self._pv_ola += (synth * self._pv_win[:, np.newaxis]) / 1.5
+            produced.append(self._pv_ola[:Hs].copy())
+            self._pv_ola[:-Hs] = self._pv_ola[Hs:]
+            self._pv_ola[-Hs:] = 0.0
+            have += Hs
+
+            # Integer analysis hop with a fractional accumulator -> no phase jitter
+            step_f = Ha + self._pv_frac_accum
+            ha_int = max(1, int(round(step_f)))
+            self._pv_frac_accum = step_f - ha_int
+            self._pv_last_ha = ha_int
+            cur_idx = (cur_idx + ha_int) % tot
+
+        self._float_playhead = float(cur_idx)
+        if produced:
+            self._pv_ready = np.vstack(([self._pv_ready] if len(self._pv_ready) else []) + produced)
+
+        # Linearly resample `frames` samples from the vocoder buffer at `pitch_ratio`
+        pos = self._pv_read_pos + np.arange(frames, dtype=np.float64) * pitch_ratio
+        i0 = np.floor(pos).astype(np.int64)
+        fr = (pos - i0).astype(np.float32)[:, np.newaxis]
+        out = self._pv_ready[i0] * (1.0 - fr) + self._pv_ready[i0 + 1] * fr
+
+        # Advance the read pointer and discard consumed samples
+        self._pv_read_pos += frames * pitch_ratio
+        drop = int(self._pv_read_pos)
+        if drop > 0:
+            self._pv_ready = self._pv_ready[drop:]
+            self._pv_read_pos -= drop
+
+        self._playhead = int(self._float_playhead) % tot
+        return out
+
+    # Mode 7 ------------------------------------------------------------------
+    @staticmethod
+    def _comb(buf: np.ndarray, pos: int, inp: np.ndarray, fb: float, frames: int):
+        """One feedback comb filter over a block. Returns (output, new position)."""
+        d = len(buf)
+        if pos + frames <= d:
+            out = buf[pos:pos + frames].copy()
+            buf[pos:pos + frames] = inp + out * fb
+        else:
+            n1 = d - pos
+            out = np.concatenate((buf[pos:], buf[:frames - n1]))
+            new = inp + out * fb
+            buf[pos:] = new[:n1]
+            buf[:frames - n1] = new[n1:]
+        return out, (pos + frames) % d
+
+    def _render_reverb(self, chunk: np.ndarray, frames: int) -> np.ndarray:
+        """6-comb stereo reverb: dry -> room -> cathedral."""
+        start = self._current_reverb
+        end = self._approach(start, self.params["reverb"], frames, tau=0.05)
+        self._current_reverb = end
+
+        fb = 0.38 + (end ** 0.75) * 0.48  # feedback: small room -> huge cathedral
+        in_l = chunk[:, 0]
+        in_r = chunk[:, 1] if self.channels > 1 else in_l
+
+        wet_l = np.zeros(frames, dtype=np.float32)
+        wet_r = np.zeros(frames, dtype=np.float32)
+        for c in range(len(self._rev_bufs_l)):
+            out_l, self._rev_idx_l[c] = self._comb(self._rev_bufs_l[c], self._rev_idx_l[c], in_l, fb, frames)
+            out_r, self._rev_idx_r[c] = self._comb(self._rev_bufs_r[c], self._rev_idx_r[c], in_r, fb, frames)
+            wet_l += out_l
+            wet_r += out_r
+
+        # Normalize, cross-diffuse the channels, and damp the highs
+        scale = 1.0 / 3.8
+        wet = np.stack([(0.82 * wet_l + 0.18 * wet_r) * scale,
+                        (0.82 * wet_r + 0.18 * wet_l) * scale], axis=1)
+        wet, self._rev_damp_zi = signal.sosfilt(self._rev_damp_sos, wet, axis=0, zi=self._rev_damp_zi)
+
+        wet_ramp = np.linspace(start, end, frames, dtype=np.float32)[:, np.newaxis] * 0.78
+        dry_ramp = 1.0 - wet_ramp * 0.55
+        wet = wet[:, :1] if self.channels == 1 else wet
+        return np.clip(chunk * dry_ramp + wet * wet_ramp, -1.0, 1.0)
 
 
 # ==============================================================================
@@ -555,7 +901,7 @@ def draw_skeleton(frame, landmarks) -> None:
         cv2.circle(frame, (int((1.0 - lm.x) * w), int(lm.y * h)), 3, (0, 255, 255), -1)
 
 
-def draw_overlay(frame, box, mode, y_source, dance_style, auto_dance_mode) -> None:
+def draw_overlay(frame, box, mode, muted, y_source, dance_style, auto_dance_mode) -> None:
     h, w = frame.shape[:2]
 
     if box is None:
@@ -571,11 +917,15 @@ def draw_overlay(frame, box, mode, y_source, dance_style, auto_dance_mode) -> No
         _text(frame, f"X={box['norm_x']:.2f}  Y={box['norm_y']:.2f}  (Y from {y_source})",
               (10, 30), 0.7, (0, 255, 0))
 
+    name, controls = MODE_INFO[mode]
     auto_tag = "ON" if auto_dance_mode else "OFF"
-    _text(frame, f"Style: {dance_style}  [Auto-Mode: {auto_tag}]", (10, 60), 0.65, (255, 220, 0))
-    _text(frame,
-          f"Mode {mode}   [M] mode  [B] Y source  [D] auto-dance  [S] skeleton  [Q] quit",
-          (10, h - 15), 0.5, (255, 255, 255), 1)
+    _text(frame, f"Mode {mode}: {name}  ({controls})", (10, 60), 0.65, (255, 220, 0))
+    _text(frame, f"Style: {dance_style}  [Auto-Mode: {auto_tag}]", (10, 88), 0.55, (255, 220, 0), 1)
+    if muted:
+        _text(frame, "MUTED", (w - 110, 30), 0.8, (0, 0, 255))
+
+    _text(frame, "[1-7] mode  [M] next  [V] mute  [B] Y source", (10, h - 38), 0.5, (255, 255, 255), 1)
+    _text(frame, "[D] auto-dance  [S] skeleton  [Q] quit", (10, h - 15), 0.5, (255, 255, 255), 1)
 
 
 # ==============================================================================
@@ -584,12 +934,13 @@ def draw_overlay(frame, box, mode, y_source, dance_style, auto_dance_mode) -> No
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Camera-controlled dual-mode soundscape with dance-style detection")
+        description="Camera-controlled seven-mode soundscape with dance-style detection")
     parser.add_argument("--audio", type=str, default=None, help="Path to audio file")
-    parser.add_argument("--mode", type=int, default=1, choices=[1, 2], help="Initial mode")
+    parser.add_argument("--mode", type=int, default=1, choices=range(1, NUM_MODES + 1),
+                        metavar=f"{{1..{NUM_MODES}}}", help="Initial mode (1-7)")
     parser.add_argument("--camera", type=int, default=0, help="Camera index")
     parser.add_argument("--auto-dance", action="store_true",
-                        help="Switch sound modes automatically from detected dance style")
+                        help="Switch between modes 1 and 2 automatically from detected dance style")
     args = parser.parse_args()
 
     engine = AudioEngine(args.audio)
@@ -615,25 +966,29 @@ def main() -> None:
             if auto_dance_mode and box is not None:
                 # Sharp/percussive/groove -> Mode 2, everything else -> Mode 1
                 target = 2 if dance_style in ("Sharp / Percussive", "Groove / Bounce") else 1
-                if target != last_auto_mode:  # only act on style changes, so manual [M] sticks
+                if target != last_auto_mode:  # only act on style changes, so manual picks stick
                     engine.set_mode(target)
                     last_auto_mode = target
 
             # If the person is lost we simply don't update, so the sound holds.
             if box is not None:
-                engine.update_filter(box["norm_y"], box["norm_x"])
+                engine.apply_control(box["norm_y"], box["norm_x"])
 
             if show_skeleton:
                 draw_skeleton(frame, landmarks)
-            draw_overlay(frame, box, engine.active_mode, tracker.y_source,
+            draw_overlay(frame, box, engine.active_mode, engine.muted, tracker.y_source,
                          dance_style, auto_dance_mode)
             cv2.imshow("Gesture of Sound", frame)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
+            elif ord("1") <= key <= ord(str(NUM_MODES)):
+                engine.set_mode(key - ord("0"))
             elif key == ord("m"):
                 engine.toggle_mode()
+            elif key == ord("v"):
+                engine.toggle_mute()
             elif key == ord("b"):
                 tracker.toggle_y_source()
             elif key == ord("d"):
