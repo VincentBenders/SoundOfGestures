@@ -15,6 +15,9 @@ __pycache__/
 .DS_Store
 Thumbs.db
 
+# Local-only large audio files / stem packs (never uploaded to GitHub)
+audio/local/
+
 # Audio files note:
 # If you prefer not to push large audio files to GitHub, uncomment the line below:
 # audio/*.wav
