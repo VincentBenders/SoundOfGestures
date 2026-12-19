@@ -3,7 +3,7 @@ Pose Tracker & 9-Feature Movement Extractor (MediaPipe Pose)
 ============================================================
 
 Cleanly separated tracking layer for Sound of Gestures:
-  Tracker (this file) -> mapper.py -> DemoSoundEngine (soundcontroller_test_ui.py)
+  Tracker (this file) -> mapper.py -> DemoSoundEngine (single_user_audio_gui.py)
 
 Outputs normalized floats in [0.0, 1.0] matching mapper.py's data contract:
   - norm_x        : horizontal center in mirrored frame (0.0 left -> 1.0 right)

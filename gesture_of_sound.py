@@ -5,7 +5,7 @@ Gesture of Sound — Camera-Controlled Soundscape
 Connects the three decoupled layers:
   1. pose_tracker.py             -> Webcam + MediaPipe Pose -> 9 normalized features (up to 3 people)
   2. mapper.py                   -> Editable movement -> sound rules (ONLY file to edit for mappings)
-  3. soundcontroller_test_ui.py  -> DemoSoundEngine (3 Single-Person scenes + Multiple People 3 stems)
+  3. single_user_audio_gui.py    -> DemoSoundEngine (3 Single-Person scenes + Multiple People 3 stems)
 
 Keys:
   [1-3] pick scene   [4] multiple people   [M] next   [V] mute
@@ -25,7 +25,7 @@ from pose_tracker import (
     PoseFeatureExtractor,
     _make_synthetic_pose,
 )
-from soundcontroller_test_ui import DemoSoundEngine
+from single_user_audio_gui import DemoSoundEngine
 
 
 SCENE_CONTROLS = {
