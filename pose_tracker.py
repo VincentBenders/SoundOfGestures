@@ -3,9 +3,9 @@ Pose Tracker & 9-Feature Movement Extractor (MediaPipe Pose)
 ============================================================
 
 Cleanly separated tracking layer for Sound of Gestures:
-  Tracker (this file) -> mapper.py -> DemoSoundEngine (single_user_audio_gui.py)
+  Tracker (this file) -> bridge.py -> DemoSoundEngine (audio_engine.py)
 
-Outputs normalized floats in [0.0, 1.0] matching mapper.py's data contract:
+Outputs normalized floats in [0.0, 1.0] matching bridge.py's data contract:
   - norm_x        : horizontal center in mirrored frame (0.0 left -> 1.0 right)
   - distance      : closeness to camera inverted (0.0 close -> 1.0 far back)
   - body_height   : vertical body height (0.0 crouched -> 0.5 normal -> 1.0 high/jumping)
@@ -149,7 +149,7 @@ def compute_bounding_rect(
 class PoseFeatureExtractor:
     """
     Converts a single person's MediaPipe pose landmarks into the 9 normalized
-    [0.0, 1.0] movement features expected by mapper.py.
+    [0.0, 1.0] movement features expected by bridge.py.
     """
 
     def __init__(self, min_visibility: float = MIN_VISIBILITY):
