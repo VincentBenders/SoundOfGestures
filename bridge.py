@@ -164,7 +164,7 @@ SINGLE_MAPPINGS: Dict[str, Dict[str, Dict[str, Any]]] = {
 FUNKY_STEM_AUDIO_PARTS: Dict[str, Any] = {
     "num_stems": 3,
     "zone_mode": "DYNAMIC",        # "FIXED" or "DYNAMIC" (tethered multi-person zones)
-    "idle_timeout_s": 1.8,         # seconds of stillness before calling set_stem_state(i, "idle")
+    # Idle state ("idle" vs "active") is supplied by tracking -> engine.set_stem_state(stem_idx, state)
     "per_stem_params": {
         # 1. Stem Volume (0.0 mute -> 1.0 full)
         "volume": {
