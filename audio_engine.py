@@ -85,7 +85,384 @@ SCENES = [
             {"key": "speed",   "label": "Speed Only",      "default": 0.5, "color": (255, 145, 55)},
         ],
     },
+    {
+        "id": 4,
+        "name": "Funky Stem 1",
+        "stem_index": 0,
+        "subtitle": "Funky Stems (Layer 1) + Volume, Resonant LP, Ping-Pong & Box-to-Big-Room",
+        "params": [
+            {"key": "volume",      "label": "Volume",          "default": 0.85, "color": (0, 230, 118)},
+            {"key": "res_lowpass", "label": "Resonant LP",     "default": 1.0,  "color": (255, 195, 0)},
+            {"key": "pingpong",    "label": "Ping-Pong Delay", "default": 0.0,  "color": (0, 229, 255)},
+            {"key": "openness",    "label": "Box -> Big Room", "default": 0.50, "color": (95, 165, 255)},
+        ],
+    },
+    {
+        "id": 5,
+        "name": "Funky Stem 2",
+        "stem_index": 1,
+        "subtitle": "Funky Stems (Layer 2) + Volume, Resonant LP, Ping-Pong & Box-to-Big-Room",
+        "params": [
+            {"key": "volume",      "label": "Volume",          "default": 0.85, "color": (0, 230, 118)},
+            {"key": "res_lowpass", "label": "Resonant LP",     "default": 1.0,  "color": (255, 195, 0)},
+            {"key": "pingpong",    "label": "Ping-Pong Delay", "default": 0.0,  "color": (0, 229, 255)},
+            {"key": "openness",    "label": "Box -> Big Room", "default": 0.50, "color": (95, 165, 255)},
+        ],
+    },
+    {
+        "id": 6,
+        "name": "Funky Stem 3",
+        "stem_index": 2,
+        "subtitle": "Funky Stems (Layer 3) + Volume, Resonant LP, Ping-Pong & Box-to-Big-Room",
+        "params": [
+            {"key": "volume",      "label": "Volume",          "default": 0.85, "color": (0, 230, 118)},
+            {"key": "res_lowpass", "label": "Resonant LP",     "default": 1.0,  "color": (255, 195, 0)},
+            {"key": "pingpong",    "label": "Ping-Pong Delay", "default": 0.0,  "color": (0, 229, 255)},
+            {"key": "openness",    "label": "Box -> Big Room", "default": 0.50, "color": (95, 165, 255)},
+        ],
+    },
 ]
+
+
+# ==============================================================================
+# REUSABLE 4-EFFECT FUNKY STEM DSP STRIP
+# ==============================================================================
+
+class FunkyStemStrip:
+    """
+    Independent real-time 4-effect DSP channel for one Funky Stem:
+      1. volume      (0.0 silence -> 1.0 full)
+      2. res_lowpass (80 Hz - 8 kHz with bold singing Q=7.0 resonance; bypassed at 1.0)
+      3. pingpong    (Fixed 240 ms double-time @ 125 BPM L<->R bounce; fader = feedback)
+      4. openness    (Bipolar Box <-> Neutral 0.50 <-> Big Room spatializer + built-in Boxy EQ)
+    """
+
+    MIN_LP_FREQ = 80.0
+    MAX_LP_FREQ = 8000.0
+    REVERB_DELAYS_L = (1117, 1361, 1559, 1783, 2027, 2293)
+    REVERB_DELAYS_R = (1153, 1399, 1597, 1823, 2069, 2339)
+
+    def __init__(self, sr: int = 44100, default_volume: float = 0.85):
+        self.sr = sr
+        self.params: Dict[str, float] = {
+            "volume": default_volume,
+            "res_lowpass": 1.0,
+            "pingpong": 0.0,
+            "openness": 0.50,
+        }
+        self._sm_volume = default_volume
+        self._sm_res_lp = 1.0
+        self._sm_pingpong = 0.0
+        self._sm_openness = 0.50
+
+        self.res_cutoff_hz = self._calc_cutoff(1.0)
+        self.btr_lp_hz = 12000.0
+        self.btr_wet_mix = 0.0
+        self.btr_width = 1.0
+        self.peak = 0.0
+
+        # Audio-owned presence state: "active" | "idle" (soft breathing glow)
+        self.state: str = "active"
+        self._idle_blend: float = 0.0
+        self._breath_phase: float = 0.0
+
+        self.init_for_sr(sr)
+
+    @classmethod
+    def _calc_cutoff(cls, norm_val: float) -> float:
+        c = max(0.0, min(1.0, float(norm_val)))
+        return float(cls.MIN_LP_FREQ * ((cls.MAX_LP_FREQ / cls.MIN_LP_FREQ) ** c))
+
+    @staticmethod
+    def _biquad_lp_sos(cutoff_hz: float, q: float, sr: int) -> np.ndarray:
+        fc = max(40.0, min(0.45 * sr, float(cutoff_hz)))
+        qv = max(0.5, min(12.0, float(q)))
+        w0 = 2.0 * math.pi * fc / sr
+        cos_w0 = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * qv)
+        b0 = 0.5 * (1.0 - cos_w0)
+        b1 = 1.0 - cos_w0
+        b2 = 0.5 * (1.0 - cos_w0)
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha
+        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+    @staticmethod
+    def _biquad_hp_sos(cutoff_hz: float, q: float, sr: int) -> np.ndarray:
+        fc = max(18.0, min(0.42 * sr, float(cutoff_hz)))
+        qv = max(0.5, min(8.0, float(q)))
+        w0 = 2.0 * math.pi * fc / sr
+        cos_w0 = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * qv)
+        b0 = 0.5 * (1.0 + cos_w0)
+        b1 = -(1.0 + cos_w0)
+        b2 = 0.5 * (1.0 + cos_w0)
+        a0 = 1.0 + alpha
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha
+        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+    @staticmethod
+    def _biquad_peaking_sos(center_hz: float, q: float, gain_db: float, sr: int) -> np.ndarray:
+        fc = max(40.0, min(0.45 * sr, float(center_hz)))
+        qv = max(0.5, min(10.0, float(q)))
+        A = 10.0 ** (float(gain_db) / 40.0)
+        w0 = 2.0 * math.pi * fc / sr
+        cos_w0 = math.cos(w0)
+        alpha = math.sin(w0) / (2.0 * qv)
+        b0 = 1.0 + alpha * A
+        b1 = -2.0 * cos_w0
+        b2 = 1.0 - alpha * A
+        a0 = 1.0 + alpha / A
+        a1 = -2.0 * cos_w0
+        a2 = 1.0 - alpha / A
+        return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
+
+    def init_for_sr(self, sr: int):
+        self.sr = sr
+        self.res_cutoff_hz = self._calc_cutoff(self._sm_res_lp)
+        self._rlp_sos = self._biquad_lp_sos(self.res_cutoff_hz, 7.0, sr)
+        self._rlp_zi = np.zeros((1, 2, 2), dtype=np.float64)
+
+        self._pp_len = int(sr * 0.75)
+        self._pp_buf = np.zeros((self._pp_len, 2), dtype=np.float32)
+        self._pp_w = 0
+
+        self._rev_bufs_l = [np.zeros(d, dtype=np.float32) for d in self.REVERB_DELAYS_L]
+        self._rev_bufs_r = [np.zeros(d, dtype=np.float32) for d in self.REVERB_DELAYS_R]
+        self._rev_idx_l = [0] * len(self.REVERB_DELAYS_L)
+        self._rev_idx_r = [0] * len(self.REVERB_DELAYS_R)
+        self._rev_damp_sos = signal.butter(1, 4200.0, btype="low", fs=sr, output="sos")
+        self._rev_damp_zi = np.zeros((self._rev_damp_sos.shape[0], 2, 2), dtype=np.float32)
+
+        self._btr_lp_sos = self._biquad_lp_sos(12000.0, 0.71, sr)
+        self._btr_lp_zi = np.zeros((1, 2, 2), dtype=np.float64)
+        self._btr_hp_sos = self._biquad_hp_sos(20.0, 0.71, sr)
+        self._btr_hp_zi = np.zeros((1, 2, 2), dtype=np.float64)
+        self._btr_bell_sos = self._biquad_peaking_sos(500.0, 2.2, 0.0, sr)
+        self._btr_bell_zi = np.zeros((1, 2, 2), dtype=np.float64)
+        self._haas_len = int(sr * 0.025) + 16
+        self._haas_buf = np.zeros(self._haas_len, dtype=np.float32)
+        self._haas_w = 0
+
+    def reset(self, volume: float = 0.85):
+        self.params["volume"] = max(0.0, min(1.0, float(volume)))
+        self.params["res_lowpass"] = 1.0
+        self.params["pingpong"] = 0.0
+        self.params["openness"] = 0.50
+        self._sm_volume = self.params["volume"]
+        self._sm_res_lp = 1.0
+        self._sm_pingpong = 0.0
+        self._sm_openness = 0.50
+        self.res_cutoff_hz = self._calc_cutoff(1.0)
+        self.btr_lp_hz = 12000.0
+        self.btr_wet_mix = 0.0
+        self.btr_width = 1.0
+        self._rlp_zi.fill(0.0)
+        self._pp_buf.fill(0.0)
+        self._btr_lp_zi.fill(0.0)
+        self._btr_hp_zi.fill(0.0)
+        self._btr_bell_zi.fill(0.0)
+        self._haas_buf.fill(0.0)
+
+    def set_params(self, updates: Dict[str, float]):
+        for k, v in updates.items():
+            if k in self.params:
+                self.params[k] = max(0.0, min(1.0, float(v)))
+
+    def set_state(self, state: str):
+        """Set stem presence state: 'active' (full control) or 'idle' / 'empty' (soft breathing glow)."""
+        self.state = "idle" if state in ("idle", "empty") else "active"
+
+    def process_block(
+        self,
+        chunk: np.ndarray,
+        frames: int,
+        welcome_env: float = 0.0,
+        duck_scale: float = 1.0,
+    ) -> np.ndarray:
+        """Process one stereo block through Resonant LP -> Ping-Pong -> Box-to-Big-Room -> Volume."""
+        # Smooth idle/empty breathing state (0.0 = active, 1.0 = soft breathing glow)
+        dt = frames / float(self.sr)
+        self._breath_phase = (self._breath_phase + dt * 0.80) % (2.0 * math.pi)
+        breath = 0.5 + 0.5 * math.sin(self._breath_phase)
+        if self.state == "idle":
+            self._idle_blend = min(1.0, self._idle_blend + dt * 0.65)
+        else:
+            self._idle_blend = max(0.0, self._idle_blend - dt * 5.0)
+        ib = self._idle_blend
+
+        # Effective targets after blending idle breathing + welcome swell + spotlight duck
+        idle_vol = 0.20 + 0.08 * breath
+        tgt_v = self.params["volume"] * (1.0 - ib) + idle_vol * ib
+        if welcome_env > 0.005:
+            tgt_v = max(tgt_v, 0.25 + 0.72 * welcome_env)
+        tgt_v = max(0.0, min(1.0, tgt_v * duck_scale))
+
+        # Fast silent bypass check (volume ramping to 0)
+        alpha_v = 1.0 - math.exp(-frames / (float(self.sr) * 0.015))
+        start_v = self._sm_volume
+        end_v = start_v + (tgt_v - start_v) * alpha_v
+        if abs(tgt_v - end_v) < 1e-4:
+            end_v = tgt_v
+        self._sm_volume = end_v
+
+        if start_v < 1e-4 and end_v < 1e-4:
+            self.peak = 0.0
+            return np.zeros((frames, 2), dtype=np.float32)
+
+        # 1. Bold Singing Resonant Low-Pass (blends into warm breathing 260-370 Hz when idle; opens cleanly on welcome)
+        alpha_lp = 1.0 - math.exp(-frames / (float(self.sr) * 0.025))
+        tgt_lp = self.params["res_lowpass"]
+        self._sm_res_lp += (tgt_lp - self._sm_res_lp) * alpha_lp
+        if abs(tgt_lp - self._sm_res_lp) < 1e-4:
+            self._sm_res_lp = tgt_lp
+        base_cutoff = self._calc_cutoff(self._sm_res_lp)
+        idle_cutoff = 260.0 + 110.0 * breath
+        eff_cutoff = math.exp(math.log(max(base_cutoff, 80.0)) * (1.0 - ib) + math.log(idle_cutoff) * ib)
+        if welcome_env > 0.005:
+            eff_cutoff = max(eff_cutoff, 400.0 * ((8000.0 / 400.0) ** welcome_env))
+        self.res_cutoff_hz = eff_cutoff
+
+        out = chunk
+        if self._sm_res_lp <= 0.992 or ib > 0.005:
+            engage = min(1.0, max(0.0, (0.992 - self._sm_res_lp) / 0.05))
+            active_q = 0.71 + (7.0 - 0.71) * engage
+            q_val = active_q * (1.0 - ib) + 1.15 * ib
+            if welcome_env > 0.005:
+                q_val = q_val * (1.0 - welcome_env) + 0.71 * welcome_env
+            self._rlp_sos = self._biquad_lp_sos(self.res_cutoff_hz, q_val, self.sr)
+            filtered, self._rlp_zi = signal.sosfilt(self._rlp_sos, out, axis=0, zi=self._rlp_zi)
+            out = np.tanh(filtered.astype(np.float32, copy=False) * (1.0 / (1.0 + 0.05 * max(0.0, q_val - 1.0))))
+
+        # 2. Fixed Double-Time Ping-Pong Delay (fades cleanly off when idle)
+        alpha_pp = 1.0 - math.exp(-frames / (float(self.sr) * 0.03))
+        tgt_pp = self.params["pingpong"] * (1.0 - ib)
+        start_p = self._sm_pingpong
+        end_p = start_p + (tgt_pp - start_p) * alpha_pp
+        if abs(tgt_pp - end_p) < 1e-4:
+            end_p = tgt_pp
+        self._sm_pingpong = end_p
+
+        d_samp = max(64, min(self._pp_len - frames - 1, int(round(self.sr * 0.240))))
+        fb_pp = end_p * 0.78
+        idx_w = (self._pp_w + np.arange(frames)) % self._pp_len
+        idx_r = (idx_w - d_samp) % self._pp_len
+        tap = self._pp_buf[idx_r].copy()
+        dry_mono = 0.5 * (out[:, 0] + out[:, 1])
+        self._pp_buf[idx_w, 0] = np.tanh(dry_mono + tap[:, 1] * fb_pp)
+        self._pp_buf[idx_w, 1] = np.tanh(tap[:, 0] * fb_pp)
+        self._pp_w = (self._pp_w + frames) % self._pp_len
+
+        if start_p >= 1e-4 or end_p >= 1e-4:
+            sw = min(1.0, start_p / 0.12) * 0.72
+            ew = min(1.0, end_p / 0.12) * 0.72
+            out = out + tap * np.linspace(sw, ew, frames, dtype=np.float32)[:, np.newaxis]
+
+        # 3. Bipolar Box-to-Big-Room Spatializer (relaxes toward neutral 0.50 when idle)
+        raw_open = self.params["openness"] * (1.0 - ib) + 0.50 * ib
+        prev_open = self._sm_openness
+        sm_open = prev_open * 0.85 + raw_open * 0.15
+        if abs(raw_open - sm_open) < 1e-4:
+            sm_open = raw_open
+        self._sm_openness = sm_open
+
+        box_amt = max(0.0, (0.5 - sm_open) * 2.0)
+        prev_room = max(0.0, (prev_open - 0.5) * 2.0)
+        room_amt = max(0.0, (sm_open - 0.5) * 2.0)
+
+        if box_amt > 0.005:
+            hp_hz = 20.0 * ((230.0 / 20.0) ** (box_amt ** 1.15))
+            if hp_hz > 24.0:
+                self._btr_hp_sos = self._biquad_hp_sos(hp_hz, 0.75, self.sr)
+                out, self._btr_hp_zi = signal.sosfilt(self._btr_hp_sos, out, axis=0, zi=self._btr_hp_zi)
+                out = out.astype(np.float32, copy=False)
+            bell_db = 7.5 * (box_amt ** 1.2)
+            if bell_db > 0.1:
+                self._btr_bell_sos = self._biquad_peaking_sos(500.0, 2.2, bell_db, self.sr)
+                out, self._btr_bell_zi = signal.sosfilt(self._btr_bell_sos, out, axis=0, zi=self._btr_bell_zi)
+                out = out.astype(np.float32, copy=False)
+            lp_hz = 12000.0 * ((350.0 / 12000.0) ** box_amt)
+            self.btr_lp_hz = lp_hz
+            self._btr_lp_sos = self._biquad_lp_sos(lp_hz, 0.71, self.sr)
+            out, self._btr_lp_zi = signal.sosfilt(self._btr_lp_sos, out, axis=0, zi=self._btr_lp_zi)
+            out = out.astype(np.float32, copy=False) * (1.0 + 1.45 * (box_amt ** 1.3))
+        else:
+            self.btr_lp_hz = 12000.0
+            self._btr_lp_zi.fill(0.0)
+            self._btr_hp_zi.fill(0.0)
+            self._btr_bell_zi.fill(0.0)
+
+        start_wet = 0.50 * (prev_room ** 1.15)
+        end_wet = 0.50 * (room_amt ** 1.15)
+        self.btr_wet_mix = end_wet
+
+        if start_wet > 1e-4 or end_wet > 1e-4:
+            fb_r = 0.25 + 0.65 * (room_amt ** 0.75)
+            in_l, in_r = out[:, 0], out[:, 1]
+            wet_l = np.zeros(frames, dtype=np.float32)
+            wet_r = np.zeros(frames, dtype=np.float32)
+            for ci in range(len(self._rev_bufs_l)):
+                bl, dl, pl = self._rev_bufs_l[ci], len(self._rev_bufs_l[ci]), self._rev_idx_l[ci]
+                if pl + frames <= dl:
+                    ocl = bl[pl:pl + frames].copy()
+                    bl[pl:pl + frames] = in_l + ocl * fb_r
+                else:
+                    n1 = dl - pl
+                    ocl = np.concatenate((bl[pl:], bl[:frames - n1]))
+                    nv = in_l + ocl * fb_r
+                    bl[pl:], bl[:frames - n1] = nv[:n1], nv[n1:]
+                self._rev_idx_l[ci] = (pl + frames) % dl
+                wet_l += ocl
+
+                br, dr, pr = self._rev_bufs_r[ci], len(self._rev_bufs_r[ci]), self._rev_idx_r[ci]
+                if pr + frames <= dr:
+                    ocr = br[pr:pr + frames].copy()
+                    br[pr:pr + frames] = in_r + ocr * fb_r
+                else:
+                    n1 = dr - pr
+                    ocr = np.concatenate((br[pr:], br[:frames - n1]))
+                    nv = in_r + ocr * fb_r
+                    br[pr:], br[:frames - n1] = nv[:n1], nv[n1:]
+                self._rev_idx_r[ci] = (pr + frames) % dr
+                wet_r += ocr
+
+            fb_norm = 1.0 / (2.4 + 2.6 * (fb_r ** 1.4))
+            wet_st = np.stack([(0.80 * wet_l + 0.20 * wet_r) * fb_norm, (0.80 * wet_r + 0.20 * wet_l) * fb_norm], axis=1)
+            wet_d, self._rev_damp_zi = signal.sosfilt(self._rev_damp_sos, wet_st, axis=0, zi=self._rev_damp_zi)
+            wet_ramp = np.linspace(start_wet, end_wet, frames, dtype=np.float32)[:, np.newaxis]
+            dry_ramp = np.sqrt(np.clip(1.0 - wet_ramp * 0.75, 0.35, 1.0))
+            out = out * dry_ramp + wet_d * wet_ramp
+
+        if abs(prev_open - 0.5) < 1e-3 and abs(sm_open - 0.5) < 1e-3:
+            self.btr_width = 1.0
+        else:
+            haas_d = max(16, int(self.sr * 0.012))
+            hi_w = (self._haas_w + np.arange(frames)) % self._haas_len
+            hi_r = (hi_w - haas_d) % self._haas_len
+            self._haas_buf[hi_w] = out[:, 1]
+            haas_r = self._haas_buf[hi_r]
+            self._haas_w = (self._haas_w + frames) % self._haas_len
+
+            haas_blend = 0.22 * (room_amt ** 1.4)
+            r_sig = out[:, 1] * (1.0 - haas_blend) + haas_r * haas_blend
+            l_sig = out[:, 0]
+
+            start_w = (prev_open * 2.0) if prev_open <= 0.5 else (1.0 + (prev_open - 0.5) * 0.90)
+            end_w = (sm_open * 2.0) if sm_open <= 0.5 else (1.0 + (sm_open - 0.5) * 0.90)
+            self.btr_width = end_w
+            w_ramp = np.linspace(start_w, end_w, frames, dtype=np.float32)
+            mid = 0.5 * (l_sig + r_sig)
+            side = 0.5 * (l_sig - r_sig) * w_ramp
+            ms_comp = np.sqrt(1.12 / (1.0 + 0.12 * (w_ramp ** 2)))
+            out = np.stack([(mid + side) * ms_comp, (mid - side) * ms_comp], axis=1)
+
+        # 4. Per-Sample Volume Ramp
+        ramp = np.linspace(start_v ** 1.2, end_v ** 1.2, frames, dtype=np.float32)[:, np.newaxis]
+        out = out * ramp
+        self.peak = float(np.max(np.abs(out)))
+        return out
 
 
 # ==============================================================================
@@ -135,20 +512,25 @@ class DemoSoundEngine:
         self.top_mode: str = "single"
         self.scene_id: int = 1  # 1=DreamyDrone, 2=DarkCinematic, 3=Techno
 
-        # Preload all 3 Single-Person audio files into RAM for instant zero-lag scene switching
-        self._scene_audio: Dict[int, Tuple[np.ndarray, int]] = {}
-        for sc_cfg in SCENES:
-            path = self._resolve_audio_file(sc_cfg["file"])
-            data, sr = sf.read(path, dtype="float32")
-            data = self._ensure_stereo(data)
-            self._scene_audio[sc_cfg["id"]] = (data, sr)
-
         # Preload Multiple-People synchronized stems (Stems_WaterSigns)
         self.stems_folder = self._resolve_stems_folder("Stems_WaterSigns")
         self.stem_names: List[str] = []
         self.stems_data: List[np.ndarray] = []
         self.stems_sr: int = 44100
         self._load_stems_folder(self.stems_folder)
+
+        # Preload all Single-Person audio files (plus Water Stem tabs reusing stems_data)
+        self._scene_audio: Dict[int, Tuple[np.ndarray, int]] = {}
+        for sc_cfg in SCENES:
+            if "file" in sc_cfg:
+                path = self._resolve_audio_file(sc_cfg["file"])
+                data, sr = sf.read(path, dtype="float32")
+                data = self._ensure_stereo(data)
+                self._scene_audio[sc_cfg["id"]] = (data, sr)
+            elif "stem_index" in sc_cfg:
+                s_idx = sc_cfg["stem_index"]
+                if s_idx < len(self.stems_data):
+                    self._scene_audio[sc_cfg["id"]] = (self.stems_data[s_idx], self.stems_sr)
 
         # Active audio buffer state (start on Single -> Scene 1)
         self.audio_data, self.sample_rate = self._scene_audio[self.scene_id]
@@ -160,20 +542,28 @@ class DemoSoundEngine:
 
         # Parameter targets (normalized 0.0 - 1.0)
         self.params: Dict[str, float] = {
-            "lowpass":   1.0,
-            "flutter":   0.0,
-            "pan":       0.5,
-            "sh_speed":  0.0,
-            "varispeed": 0.5,
-            "reverb":    0.0,
-            "pitch":     0.5,
-            "speed":     0.5,
+            "lowpass":     1.0,
+            "flutter":     0.0,
+            "pan":         0.5,
+            "sh_speed":    0.0,
+            "varispeed":   0.5,
+            "reverb":      0.0,
+            "pitch":       0.5,
+            "speed":       0.5,
+            "volume":      0.85,
+            "res_lowpass": 1.0,
+            "pingpong":    0.0,
+            "openness":    0.50,
         }
         self.stem_levels: List[float] = [1.0] * len(self.stems_data)
-        self._stem_gains: List[float] = [1.0] * len(self.stems_data)
         self._stem_peaks: List[float] = [0.0] * len(self.stems_data)
+        self.stem_strips: List[FunkyStemStrip] = [
+            FunkyStemStrip(self.stems_sr, default_volume=1.0) for _ in range(len(self.stems_data))
+        ]
+        # Per-stem welcome swell timers (triggered by trigger_stem_welcome)
+        self._stem_welcome_start: List[float] = [-10.0] * len(self.stems_data)
 
-        # Smoothed DSP state
+        # Smoothed DSP state (Single-Person Scenes 1-3)
         self._sm_lowpass = 1.0
         self._sm_flutter = 0.0
         self._sm_pan = 0.5
@@ -193,7 +583,6 @@ class DemoSoundEngine:
         self._beep_env = 0.0
         self._beep_att = 0
         self._current_beep_pitch = 440.0
-        self._beep_flash = 0.0
 
         # DSP Filters, Phase Vocoder, Reverb & Visual buffers
         self._init_dsp_for_sr(self.sample_rate)
@@ -282,6 +671,11 @@ class DemoSoundEngine:
         self._rev_damp_sos = signal.butter(1, 4200.0, btype="low", fs=sr, output="sos")
         self._rev_damp_zi = np.zeros((self._rev_damp_sos.shape[0], 2, 2), dtype=np.float32)
 
+        # Re-initialize the 3 independent FunkyStemStrip DSP channels for sample rate `sr`
+        if hasattr(self, "stem_strips"):
+            for strip in self.stem_strips:
+                strip.init_for_sr(sr)
+
         # Spectrum analysis buffers
         self._latest_chunk = np.zeros((self.block_size, 2), dtype=np.float32)
         self._window = np.hanning(self.block_size)
@@ -312,6 +706,10 @@ class DemoSoundEngine:
         self._sm_reverb = self.params["reverb"]
         self._sm_pitch_st = (self.params["pitch"] - 0.5) * 24.0
         self._sm_speed_ratio = 2.0 ** ((self.params["speed"] - 0.5) * 2.0)
+        if "stem_index" in cfg and hasattr(self, "stem_strips"):
+            s_idx = cfg["stem_index"]
+            if 0 <= s_idx < len(self.stem_strips):
+                self.stem_strips[s_idx].reset(volume=self.params["volume"])
 
     def _switch_sample_rate_if_needed(self, target_sr: int, apply_fn):
         need_restart = self.is_running and (target_sr != self.sample_rate)
@@ -374,35 +772,87 @@ class DemoSoundEngine:
                 val = 1.0 if level is None else max(0.0, min(1.0, float(level)))
                 for i in range(len(self.stem_levels)):
                     self.stem_levels[i] = val
+                    self.stem_strips[i].reset(volume=val)
+
+    def set_stem_params(self, stem_idx: int, updates: Dict[str, float]) -> Dict[str, float]:
+        """
+        Thread-safe per-stem 4-effect setter for Multiple People / StemMixer mode.
+        `stem_idx`: 0, 1, or 2 (Funky Stem 1, 2, 3)
+        `updates`: normalized [0.0 - 1.0] floats for keys:
+                   'volume', 'res_lowpass', 'pingpong', 'openness'
+        """
+        with self._lock:
+            if 0 <= stem_idx < len(self.stem_strips):
+                self.stem_strips[stem_idx].set_params(updates)
+                if "volume" in updates:
+                    self.stem_levels[stem_idx] = self.stem_strips[stem_idx].params["volume"]
+                return dict(self.stem_strips[stem_idx].params)
+            return {}
+
+    def get_stem_params(self, stem_idx: int) -> Dict[str, float]:
+        with self._lock:
+            if 0 <= stem_idx < len(self.stem_strips):
+                return dict(self.stem_strips[stem_idx].params)
+            return {}
+
+    def set_stem_state(self, stem_idx: int, state: str) -> None:
+        """
+        Tell audio_engine whether stem `stem_idx` (0, 1, 2) is 'active' or 'idle'/'empty'.
+        audio_engine owns how idle/empty sounds (soft, warm breathing glow).
+        """
+        with self._lock:
+            if 0 <= stem_idx < len(self.stem_strips):
+                self.stem_strips[stem_idx].set_state(state)
+
+    def trigger_stem_welcome(self, stem_idx: int) -> None:
+        """
+        Trigger the clean ~0.9s Welcome Volume Swell on `stem_idx` (+ subtle duck on others)
+        when a new player enters that stem's zone.
+        """
+        with self._lock:
+            if 0 <= stem_idx < len(self._stem_welcome_start):
+                self._stem_welcome_start[stem_idx] = time.monotonic()
 
     def set_params(self, updates: Dict[str, float]) -> Dict[str, float]:
         """
         Thread-safe MediaPipe-ready parameter setter taking normalized [0.0 - 1.0] floats.
         Supports:
-          Single mode keys:   lowpass, flutter, pan, sh_speed, varispeed, reverb, pitch, speed
+          Single mode keys:   lowpass, flutter, pan, sh_speed, varispeed, reverb, pitch, speed,
+                              volume, res_lowpass, pingpong, openness
           Multiple mode keys: stem_1, stem_2, stem_3
         """
         with self._lock:
+            active_strip_idx = (self.scene_id - 4) if (self.top_mode == "single" and self.scene_id >= 4) else -1
             for k, v in updates.items():
                 clamped = max(0.0, min(1.0, float(v)))
                 if k in self.params:
                     self.params[k] = clamped
+                    if 0 <= active_strip_idx < len(self.stem_strips) and k in self.stem_strips[active_strip_idx].params:
+                        self.stem_strips[active_strip_idx].params[k] = clamped
                 elif k.startswith("stem_"):
                     try:
                         idx = int(k.split("_")[1]) - 1
                         if 0 <= idx < len(self.stem_levels):
                             self.stem_levels[idx] = clamped
+                            self.stem_strips[idx].params["volume"] = clamped
                     except ValueError:
                         pass
             return dict(self.params)
 
-    def update_filter(self, norm_y: float, norm_x: float = 0.0):
-        """Backward-compatible helper mapping (norm_y, norm_x) to the active scene's first 2 parameters."""
-        cfg = next(s for s in SCENES if s["id"] == self.scene_id)
-        k1 = cfg["params"][0]["key"]
-        k2 = cfg["params"][1]["key"]
-        self.set_params({k1: norm_y, k2: norm_x})
-        return norm_y, norm_y, norm_x, norm_x
+    def update_openness(self, value: float, stem_idx: Optional[int] = None) -> float:
+        """
+        Cleanly decoupled Box-to-Big-Room controller (0.0 = small box, 0.5 = neutral, 1.0 = big hall).
+        Optionally pass `stem_idx` (0, 1, 2) to target a specific Funky Stem in Multiple People mode.
+        """
+        clamped = max(0.0, min(1.0, float(value)))
+        with self._lock:
+            if stem_idx is not None and 0 <= stem_idx < len(self.stem_strips):
+                self.stem_strips[stem_idx].params["openness"] = clamped
+            else:
+                self.params["openness"] = clamped
+                if self.top_mode == "single" and 0 <= (self.scene_id - 4) < len(self.stem_strips):
+                    self.stem_strips[self.scene_id - 4].params["openness"] = clamped
+        return clamped
 
     def get_visual_data(self) -> Dict[str, Any]:
         with self._lock:
@@ -418,7 +868,25 @@ class DemoSoundEngine:
             sm_rev = self._sm_reverb
             sm_p_st = self._sm_pitch_st
             sm_sp = self._sm_speed_ratio
-            stem_lvls = list(self.stem_levels)
+            if top_mode == "single" and 0 <= (scene_id - 4) < len(self.stem_strips):
+                st = self.stem_strips[scene_id - 4]
+                sm_vol = st._sm_volume
+                res_cut = st.res_cutoff_hz
+                sm_pp = st._sm_pingpong
+                sm_open = st._sm_openness
+                btr_lp = st.btr_lp_hz
+                btr_wet = st.btr_wet_mix
+                btr_w = st.btr_width
+            else:
+                sm_vol = self.params["volume"]
+                res_cut = 8000.0
+                sm_pp = 0.0
+                sm_open = 0.50
+                btr_lp = 12000.0
+                btr_wet = 0.0
+                btr_w = 1.0
+            stem_lvls = [st.params["volume"] for st in self.stem_strips]
+            stem_states = [st.state for st in self.stem_strips]
             stem_peaks = list(self._stem_peaks)
             sr = self.sample_rate
 
@@ -444,7 +912,15 @@ class DemoSoundEngine:
             "reverb": sm_rev,
             "pitch_st": sm_p_st,
             "speed_ratio": sm_sp,
+            "volume": sm_vol,
+            "res_cutoff_hz": res_cut,
+            "pingpong": sm_pp,
+            "openness": sm_open,
+            "btr_lp_hz": btr_lp,
+            "btr_wet_mix": btr_wet,
+            "btr_width": btr_w,
             "stem_levels": stem_lvls,
+            "stem_states": stem_states,
             "stem_peaks": stem_peaks,
             "bands": bands,
             "sample_rate": sr,
@@ -759,21 +1235,37 @@ class DemoSoundEngine:
                     stage = self._apply_lowpass(chunk, frames)
                     stage = self._apply_flutter(stage, frames)
                     stage = self._apply_pan(stage, frames)
-                else:
+                elif self.scene_id == 3:
                     # Scene 3 (Techno): Decoupled Pitch & Speed + Low-Pass + Reverb
                     chunk = self._read_phase_vocoder_chunk(frames)
                     stage = self._apply_lowpass(chunk, frames)
                     stage = self._apply_reverb(stage, frames)
+                else:
+                    # Scenes 4-6 (Funky Stems 1-3): Volume + Resonant LP + Ping-Pong Delay + Box-to-Big-Room
+                    chunk = self._read_loop_chunk(frames)
+                    s_idx = max(0, min(len(self.stem_strips) - 1, self.scene_id - 4))
+                    stage = self.stem_strips[s_idx].process_block(chunk, frames)
                 stage_out = np.clip(stage, -1.0, 1.0)
             else:
-                # Multiple People: 3 synchronized stems from Stems_WaterSigns
+                # Multiple People: 3 synchronized Funky Stems, each with its own independent 4-effect strip
                 pos = self._stems_playhead
                 tot = self.stems_total_frames
                 end_pos = pos + frames
                 wrap = end_pos > tot
                 self._stems_playhead = (end_pos % tot) if not wrap else (frames - (tot - pos))
 
-                fade_alpha = 1.0 - math.exp(-frames / (float(self.sample_rate) * 0.005))
+                # Compute Welcome Volume Swell envelopes (and subtle spotlight duck on other stems)
+                now_t = time.monotonic()
+                welcome_envs = [0.0] * len(self.stems_data)
+                max_w = 0.0
+                for i in range(len(self.stems_data)):
+                    age = now_t - self._stem_welcome_start[i]
+                    if 0.0 <= age < 0.90:
+                        env = (age / 0.16) if age < 0.16 else max(0.0, 1.0 - (age - 0.16) / 0.74) ** 1.5
+                        welcome_envs[i] = env
+                        if env > max_w:
+                            max_w = env
+
                 mix = np.zeros((frames, 2), dtype=np.float32)
                 for i, stem_arr in enumerate(self.stems_data):
                     if not wrap:
@@ -781,19 +1273,11 @@ class DemoSoundEngine:
                     else:
                         p1 = stem_arr[pos:]
                         ch = np.concatenate((p1, stem_arr[:frames - len(p1)]), axis=0)
-                    target_g = self.stem_levels[i] ** 1.25
-                    sg = self._stem_gains[i]
-                    eg = sg + (target_g - sg) * fade_alpha
-                    if abs(target_g - eg) < 1e-4:
-                        eg = target_g
-                    self._stem_gains[i] = eg
-                    if sg > 0.0 or eg > 0.0:
-                        ramp = np.linspace(sg, eg, frames, dtype=np.float32)[:, np.newaxis]
-                        scaled = ch * ramp
-                        mix += scaled
-                        self._stem_peaks[i] = float(np.max(np.abs(scaled)))
-                    else:
-                        self._stem_peaks[i] = 0.0
+                    w_env = welcome_envs[i]
+                    duck = 1.0 if w_env > 0.005 else (1.0 - 0.22 * max_w)
+                    processed = self.stem_strips[i].process_block(ch, frames, welcome_env=w_env, duck_scale=duck)
+                    mix += processed
+                    self._stem_peaks[i] = self.stem_strips[i].peak
                 stage_out = np.clip(mix, -1.0, 1.0)
 
         outdata[:] = stage_out
@@ -885,8 +1369,17 @@ def set_scene(scene_id: int):
 def set_params(updates: Dict[str, float]) -> Dict[str, float]:
     return get_engine().set_params(updates)
 
-def update_filter(norm_y: float, norm_x: float = 0.0):
-    return get_engine().update_filter(norm_y, norm_x)
+def set_stem_params(stem_idx: int, updates: Dict[str, float]) -> Dict[str, float]:
+    return get_engine().set_stem_params(stem_idx, updates)
+
+def set_stem_state(stem_idx: int, state: str) -> None:
+    get_engine().set_stem_state(stem_idx, state)
+
+def trigger_stem_welcome(stem_idx: int) -> None:
+    get_engine().trigger_stem_welcome(stem_idx)
+
+def update_openness(value: float, stem_idx: Optional[int] = None) -> float:
+    return get_engine().update_openness(value, stem_idx=stem_idx)
 
 
 # ==============================================================================
@@ -921,13 +1414,86 @@ def _format_param_readout(key: str, vis: dict) -> str:
         return f"{sign}{st:4.1f} st"
     if key == "speed":
         return f"{vis['speed_ratio']:4.2f}x"
+    if key == "volume":
+        v = vis["volume"]
+        return "MUTE" if v < 0.01 else f"{int(round(v * 100)):3d}%"
+    if key == "res_lowpass":
+        hz = vis["res_cutoff_hz"]
+        return f"{hz:5.0f} Hz" if hz < 1000 else f"{hz / 1000.0:4.2f} kHz"
+    if key == "pingpong":
+        pp = vis["pingpong"]
+        return "OFF" if pp < 0.03 else f"{int(round(pp * 100)):3d}%"
+    if key == "openness":
+        op = vis["openness"]
+        if 0.46 <= op <= 0.54:
+            return "NEUTRAL"
+        if op < 0.46:
+            return f"BOX {int(round((0.5 - op) * 200))}%"
+        return f"HALL {int(round((op - 0.5) * 200))}%"
     return f"{int(round(vis['params'].get(key, 0.0) * 100))}%"
+
+
+def _format_param_specs(key: str, vis: dict) -> str:
+    """Detailed live specs shown under the Scene Title for whichever parameter box is selected."""
+    if key == "volume":
+        v = vis["volume"]
+        return f"Volume: {int(round(v * 100)):3d}%   |   Gain: {v ** 1.2:.2f}x   |   Range: 0% (Mute) -> 100%"
+    if key == "res_lowpass":
+        hz = vis["res_cutoff_hz"]
+        sm_lp = vis["params"].get("res_lowpass", 1.0)
+        if sm_lp > 0.992:
+            return "Resonant LP: OPEN (Bypassed)   |   Resonance: Q = 0.71   |   Range: 80 Hz – 8.0 kHz (log)"
+        hz_s = f"{hz:4.0f} Hz" if hz < 1000 else f"{hz / 1000.0:.2f} kHz"
+        engage = min(1.0, (0.992 - sm_lp) / 0.05)
+        q_val = 0.71 + (7.0 - 0.71) * engage
+        return f"Resonant LP: {hz_s}   |   Resonance: Q = {q_val:.2f} (Singing Peak)   |   Range: 80 Hz – 8.0 kHz (log)"
+    if key == "pingpong":
+        pp = vis["pingpong"]
+        fb_pct = int(round(pp * 78))
+        st = "OFF" if pp < 0.03 else f"ON ({int(round(pp * 100))}%)"
+        return f"Ping-Pong Delay: {st}   |   Time: 240 ms (1/8 @ 125 BPM)   |   Feedback: {fb_pct:2d}%"
+    if key == "openness":
+        op_val = vis["openness"]
+        lp_hz = vis["btr_lp_hz"]
+        lp_str = "OPEN" if lp_hz >= 11900 else (f"{lp_hz:4.0f} Hz" if lp_hz < 1000 else f"{lp_hz / 1000.0:.2f} kHz")
+        wet_pct = int(round(vis["btr_wet_mix"] * 100))
+        w_pct = int(round(vis["btr_width"] * 100))
+        return f"Openness: {op_val:.2f}   |   Box LPF: {lp_str}   |   Hall Wet: {wet_pct:2d}%   |   Stereo Width: {w_pct:3d}%"
+    if key == "lowpass":
+        hz = vis["cutoff_hz"]
+        hz_s = f"{hz:4.0f} Hz" if hz < 1000 else f"{hz / 1000.0:.2f} kHz"
+        return f"Low-Pass Cutoff: {hz_s}   |   4th-Order Butterworth   |   Range: 80 Hz – 8.0 kHz"
+    if key == "flutter":
+        hz = vis["flutter_hz"]
+        st = "Smooth (OFF)" if hz < 0.1 else f"{hz:.1f} Hz"
+        return f"Flutter Pulse: {st}   |   Amplitude Tremolo   |   Range: 1.5 – 15.0 Hz"
+    if key == "pan":
+        return f"Stereo Pan: {_format_param_readout('pan', vis)}   |   Equal-Power Left <-> Center <-> Right"
+    if key == "sh_speed":
+        hz = vis["sh_hz"]
+        st = "OFF" if hz < 0.1 else f"{hz:.1f} Hz"
+        return f"S&H Beeps: {st}   |   Pentatonic Sine Pings   |   Range: 2.0 – 22.0 Hz"
+    if key == "varispeed":
+        st = vis["varispeed_st"]
+        ratio = 2.0 ** (st / 12.0)
+        return f"Pitch & Speed: {st:+.1f} st ({ratio:.2f}x)   |   Linked Varispeed (-12 to +12 st)"
+    if key == "reverb":
+        rv = vis["reverb"]
+        return f"Stereo Reverb: {int(round(rv * 100)):3d}%   |   6-Comb Damped Hall   |   Range: Dry -> 100%"
+    if key == "pitch":
+        st = vis["pitch_st"]
+        return f"Pitch Only: {st:+.1f} st   |   Phase Vocoder (Tempo Locked)   |   Range: -12 to +12 st"
+    if key == "speed":
+        sp = vis["speed_ratio"]
+        return f"Speed Only: {sp:.2f}x   |   Phase Vocoder (Pitch Locked)   |   Range: 0.50x – 2.00x"
+    return f"{key}: {int(round(vis['params'].get(key, 0.0) * 100))}%"
 
 
 def run_demo_ui():
     import pygame
 
     engine = start_audio()
+    engine.set_scene(4)  # Start standalone test UI on Active Demo (Funky Stem 1)
 
     pygame.init()
     pygame.font.init()
@@ -960,21 +1526,25 @@ def run_demo_ui():
 
     STEM_COLORS = [COLOR_CYAN, COLOR_PURPLE, COLOR_GREEN]
 
-    # Top Header Tabs: Single Person vs Multiple People
-    btn_single = pygame.Rect(350, 15, 195, 38)
-    btn_multi = pygame.Rect(555, 15, 215, 38)
+    # Top Header Buttons: Idle & Reset
+    btn_idle = pygame.Rect(width - 252, 17, 102, 34)
     btn_reset = pygame.Rect(width - 140, 17, 108, 34)
 
-    # Left Scene Sidebar (used in Single Person mode)
-    sidebar_x, sidebar_y, sidebar_w, sidebar_h = 20, 74, 220, height - 114
-    scene_rects = [
-        pygame.Rect(sidebar_x + 12, sidebar_y + 52 + i * 74, sidebar_w - 24, 62)
-        for i in range(len(SCENES))
-    ]
+    # Left Scene Sidebar: ACTIVE (Funky Stems) on top, ARCHIVE (older scenes) below
+    sidebar_x, sidebar_y, sidebar_w, sidebar_h = 20, 74, 212, height - 114
+    active_scenes = [s for s in SCENES if "stem_index" in s]
+    legacy_scenes = [s for s in SCENES if "stem_index" not in s]
+    sidebar_items: List[Tuple[Dict[str, Any], pygame.Rect, bool]] = []
+    for idx, sc_cfg in enumerate(active_scenes):
+        sidebar_items.append((sc_cfg, pygame.Rect(sidebar_x + 12, sidebar_y + 38 + idx * 46, sidebar_w - 24, 38), True))
+    legacy_header_y = sidebar_y + 38 + len(active_scenes) * 46 + 18
+    for idx, sc_cfg in enumerate(legacy_scenes):
+        sidebar_items.append((sc_cfg, pygame.Rect(sidebar_x + 12, legacy_header_y + 24 + idx * 44, sidebar_w - 24, 36), False))
 
     smooth_bands = np.zeros(engine.NUM_BANDS, dtype=np.float32)
     smooth_stem_peaks = [0.0] * len(engine.stems_data)
     active_drag_idx: Optional[int] = None
+    selected_param_idx: int = 0
     fader_rects: List[pygame.Rect] = []
     strip_rects: List[pygame.Rect] = []
 
@@ -983,12 +1553,18 @@ def run_demo_ui():
             return
         fr = fader_rects[idx]
         rel = max(0.0, min(1.0, 1.0 - ((my - fr.top) / float(fr.height))))
-        if engine.top_mode == "single":
-            cfg = next(s for s in SCENES if s["id"] == engine.scene_id)
-            key = cfg["params"][idx]["key"]
-            engine.set_params({key: rel})
+        cfg = next(s for s in SCENES if s["id"] == engine.scene_id)
+        key = cfg["params"][idx]["key"]
+        if key == "openness":
+            engine.update_openness(rel)
         else:
-            engine.set_params({f"stem_{idx + 1}": rel})
+            engine.set_params({key: rel})
+
+    def _toggle_idle():
+        if engine.scene_id >= 4:
+            idx = engine.scene_id - 4
+            cur = engine.stem_strips[idx].state
+            engine.set_stem_state(idx, "active" if cur == "idle" else "idle")
 
     running = True
     try:
@@ -999,62 +1575,64 @@ def run_demo_ui():
                 elif event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
                         running = False
-                    elif event.key == pygame.K_TAB:
-                        engine.set_top_mode("multiple" if engine.top_mode == "single" else "single")
-                        active_drag_idx = None
                     elif event.key == pygame.K_r:
                         engine.reset_current_params()
-                    elif event.key == pygame.K_0 and engine.top_mode == "multiple":
-                        engine.reset_current_params(0.0)
-                    elif event.key == pygame.K_SPACE and engine.top_mode == "single":
+                    elif event.key == pygame.K_i:
+                        _toggle_idle()
+                    elif event.key == pygame.K_SPACE:
                         next_sc = (engine.scene_id % len(SCENES)) + 1
                         engine.set_scene(next_sc)
                         active_drag_idx = None
-                    elif event.key in (pygame.K_1, pygame.K_2, pygame.K_3) and engine.top_mode == "single":
+                        selected_param_idx = 0
+                    elif event.key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5, pygame.K_6):
                         engine.set_scene(event.key - pygame.K_0)
                         active_drag_idx = None
+                        selected_param_idx = 0
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
                     active_drag_idx = None
                 elif event.type == pygame.MOUSEMOTION and active_drag_idx is not None:
                     _apply_fader(active_drag_idx, event.pos[1])
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     m_pos = event.pos
-                    if btn_single.collidepoint(m_pos):
-                        engine.set_top_mode("single")
-                        active_drag_idx = None
-                    elif btn_multi.collidepoint(m_pos):
-                        engine.set_top_mode("multiple")
-                        active_drag_idx = None
-                    elif btn_reset.collidepoint(m_pos):
+                    if btn_reset.collidepoint(m_pos):
                         engine.reset_current_params()
+                    elif btn_idle.collidepoint(m_pos) and engine.scene_id >= 4:
+                        _toggle_idle()
                     else:
                         handled = False
-                        if engine.top_mode == "single":
-                            for i, s_rect in enumerate(scene_rects):
-                                if s_rect.collidepoint(m_pos):
-                                    engine.set_scene(SCENES[i]["id"])
-                                    active_drag_idx = None
-                                    handled = True
-                                    break
+                        for sc_cfg, s_rect, _ in sidebar_items:
+                            if s_rect.collidepoint(m_pos):
+                                engine.set_scene(sc_cfg["id"])
+                                active_drag_idx = None
+                                selected_param_idx = 0
+                                handled = True
+                                break
                         if not handled:
                             for i, fr in enumerate(fader_rects):
                                 if fr.inflate(32, 16).collidepoint(m_pos):
                                     active_drag_idx = i
+                                    selected_param_idx = i
                                     _apply_fader(i, m_pos[1])
+                                    handled = True
+                                    break
+                        if not handled:
+                            for i, sr in enumerate(strip_rects):
+                                if sr.collidepoint(m_pos):
+                                    selected_param_idx = i
                                     break
                 elif event.type == pygame.MOUSEWHEEL:
                     m_pos = pygame.mouse.get_pos()
                     vis_now = engine.get_visual_data()
                     for i, sr in enumerate(strip_rects):
                         if sr.collidepoint(m_pos):
-                            if engine.top_mode == "single":
-                                cfg = next(s for s in SCENES if s["id"] == engine.scene_id)
-                                key = cfg["params"][i]["key"]
-                                cur_v = vis_now["params"][key]
-                                engine.set_params({key: cur_v + event.y * 0.05})
+                            selected_param_idx = i
+                            cfg = next(s for s in SCENES if s["id"] == engine.scene_id)
+                            key = cfg["params"][i]["key"]
+                            cur_v = vis_now["params"][key]
+                            if key == "openness":
+                                engine.update_openness(cur_v + event.y * 0.05)
                             else:
-                                cur_v = vis_now["stem_levels"][i]
-                                engine.set_params({f"stem_{i + 1}": cur_v + event.y * 0.05})
+                                engine.set_params({key: cur_v + event.y * 0.05})
                             break
 
             vis = engine.get_visual_data()
@@ -1073,25 +1651,16 @@ def run_demo_ui():
             pygame.draw.rect(screen, COLOR_BORDER, header_rect, width=1, border_radius=8)
 
             screen.blit(title_font.render("Sound of Gestures", True, COLOR_TEXT_PRIMARY), (36, 15))
-            screen.blit(small_font.render("Interactive Demo Controller", True, COLOR_TEXT_SECONDARY), (36, 36))
+            screen.blit(small_font.render("Audio Engine Test UI", True, COLOR_TEXT_SECONDARY), (36, 36))
 
-            # Top Mode 1: Single Person
-            s_act = (vis["top_mode"] == "single")
-            s_hov = btn_single.collidepoint(m_pos)
-            pygame.draw.rect(screen, (20, 48, 70) if s_act else ((28, 36, 52) if s_hov else COLOR_PANEL_INNER), btn_single, border_radius=6)
-            pygame.draw.rect(screen, COLOR_CYAN if s_act else COLOR_BORDER, btn_single, width=2 if s_act else 1, border_radius=6)
-            pygame.draw.circle(screen, COLOR_CYAN if s_act else (70, 80, 105), (btn_single.x + 16, btn_single.centery), 4 if s_act else 3)
-            screen.blit(card_font.render("Single Person", True, COLOR_CYAN if s_act else (COLOR_TEXT_PRIMARY if s_hov else COLOR_TEXT_SECONDARY)), (btn_single.x + 30, btn_single.y + 9))
-
-            # Top Mode 2: Multiple People
-            m_act = (vis["top_mode"] == "multiple")
-            m_hov = btn_multi.collidepoint(m_pos)
-            pygame.draw.rect(screen, (22, 54, 42) if m_act else ((28, 36, 52) if m_hov else COLOR_PANEL_INNER), btn_multi, border_radius=6)
-            pygame.draw.rect(screen, COLOR_GREEN if m_act else COLOR_BORDER, btn_multi, width=2 if m_act else 1, border_radius=6)
-            pygame.draw.circle(screen, COLOR_GREEN if m_act else (70, 80, 105), (btn_multi.x + 16, btn_multi.centery), 4 if m_act else 3)
-            screen.blit(card_font.render("Multiple People", True, COLOR_GREEN if m_act else (COLOR_TEXT_PRIMARY if m_hov else COLOR_TEXT_SECONDARY)), (btn_multi.x + 30, btn_multi.y + 9))
-
-            screen.blit(mini_font.render("[Tab: switch]", True, COLOR_TEXT_MUTED), (btn_multi.right + 14, 28))
+            # Idle Button (shown on Funky Stem tabs)
+            if vis["scene_id"] >= 4:
+                is_idle_on = vis["stem_states"][vis["scene_id"] - 4] == "idle"
+                i_hov = btn_idle.collidepoint(m_pos)
+                pygame.draw.rect(screen, (52, 42, 18) if is_idle_on else ((32, 40, 58) if i_hov else COLOR_PANEL_INNER), btn_idle, border_radius=6)
+                pygame.draw.rect(screen, COLOR_GOLD if is_idle_on else COLOR_BORDER, btn_idle, width=2 if is_idle_on else 1, border_radius=6)
+                i_txt = small_font.render("Idle: ON" if is_idle_on else "Idle (I)", True, COLOR_GOLD if is_idle_on else (COLOR_TEXT_PRIMARY if i_hov else COLOR_TEXT_SECONDARY))
+                screen.blit(i_txt, (btn_idle.centerx - i_txt.get_width() // 2, btn_idle.centery - i_txt.get_height() // 2))
 
             # Reset Button
             r_hov = btn_reset.collidepoint(m_pos)
@@ -1107,51 +1676,57 @@ def run_demo_ui():
             strip_rects = []
 
             if vis["top_mode"] == "single":
-                # --- Left Sidebar: 3 Curated Audio Scenes ---
+                # --- Minimal Left Sidebar: ACTIVE (Funky Stems) + ARCHIVE ---
                 pygame.draw.rect(screen, COLOR_PANEL, (sidebar_x, sidebar_y, sidebar_w, sidebar_h), border_radius=8)
                 pygame.draw.rect(screen, COLOR_BORDER, (sidebar_x, sidebar_y, sidebar_w, sidebar_h), width=1, border_radius=8)
-                screen.blit(card_font.render("Audio Modes", True, COLOR_TEXT_PRIMARY), (sidebar_x + 16, sidebar_y + 16))
 
-                for i, sc_cfg in enumerate(SCENES):
-                    sr = scene_rects[i]
+                screen.blit(mini_font.render("ACTIVE", True, COLOR_GREEN), (sidebar_x + 16, sidebar_y + 16))
+                pygame.draw.line(screen, COLOR_BORDER, (sidebar_x + 14, legacy_header_y - 4), (sidebar_x + sidebar_w - 14, legacy_header_y - 4), 1)
+                screen.blit(mini_font.render("ARCHIVE", True, COLOR_TEXT_MUTED), (sidebar_x + 16, legacy_header_y + 6))
+
+                for sc_cfg, sr, is_active_demo in sidebar_items:
                     is_sel = (vis["scene_id"] == sc_cfg["id"])
                     is_hov = sr.collidepoint(m_pos)
-                    pygame.draw.rect(screen, (20, 48, 70) if is_sel else ((28, 36, 52) if is_hov else COLOR_PANEL_INNER), sr, border_radius=7)
-                    pygame.draw.rect(screen, COLOR_CYAN if is_sel else COLOR_BORDER, sr, width=2 if is_sel else 1, border_radius=7)
-                    pygame.draw.circle(screen, COLOR_CYAN if is_sel else (70, 80, 105), (sr.x + 16, sr.y + 22), 4 if is_sel else 3)
-                    screen.blit(card_font.render(f"{sc_cfg['id']}. {sc_cfg['name']}", True, COLOR_CYAN if is_sel else COLOR_TEXT_PRIMARY), (sr.x + 28, sr.y + 11))
-                    p_summary = " · ".join(p["label"].split()[0] for p in sc_cfg["params"])
-                    screen.blit(mini_font.render(p_summary, True, COLOR_TEXT_SECONDARY if is_sel else COLOR_TEXT_MUTED), (sr.x + 14, sr.y + 38))
-
-                hint_s = mini_font.render("Press 1-3 or Space to switch", True, COLOR_TEXT_MUTED)
-                screen.blit(hint_s, (sidebar_x + (sidebar_w - hint_s.get_width()) // 2, sidebar_y + 290))
+                    sel_col = COLOR_GREEN if is_active_demo else COLOR_CYAN
+                    sel_bg = (20, 52, 44) if is_active_demo else (20, 44, 64)
+                    idle_bg = COLOR_PANEL_INNER if is_active_demo else (15, 19, 30)
+                    pygame.draw.rect(screen, sel_bg if is_sel else ((26, 34, 50) if is_hov else idle_bg), sr, border_radius=6)
+                    if is_sel:
+                        pygame.draw.rect(screen, sel_col, sr, width=1, border_radius=6)
+                    dot_col = sel_col if is_sel else (COLOR_GREEN if is_active_demo else (55, 65, 85))
+                    pygame.draw.circle(screen, dot_col, (sr.x + 14, sr.centery), 3)
+                    title_col = sel_col if is_sel else (COLOR_TEXT_PRIMARY if is_active_demo else COLOR_TEXT_SECONDARY)
+                    lbl = card_font.render(sc_cfg["name"], True, title_col)
+                    screen.blit(lbl, (sr.x + 26, sr.centery - lbl.get_height() // 2))
 
                 # Mini live spectrum at bottom of sidebar
-                sp_x, sp_y, sp_w, sp_h = sidebar_x + 14, sidebar_y + sidebar_h - 125, sidebar_w - 28, 108
-                screen.blit(mini_font.render("LIVE SPECTRUM", True, COLOR_TEXT_MUTED), (sp_x, sp_y - 18))
+                sp_x, sp_y, sp_w, sp_h = sidebar_x + 14, sidebar_y + sidebar_h - 106, sidebar_w - 28, 92
                 pygame.draw.rect(screen, COLOR_PANEL_INNER, (sp_x, sp_y, sp_w, sp_h), border_radius=6)
                 pygame.draw.rect(screen, COLOR_BORDER, (sp_x, sp_y, sp_w, sp_h), width=1, border_radius=6)
                 nb = len(smooth_bands)
                 bw = (sp_w - 10) / float(nb)
+                spec_col = COLOR_GREEN if "stem_index" in next(s for s in SCENES if s["id"] == vis["scene_id"]) else COLOR_CYAN
                 for bi in range(nb):
                     bh = int(math.sqrt(min(1.0, smooth_bands[bi] / 0.008)) * (sp_h - 10))
                     if bh > 1:
                         bx = int(sp_x + 5 + bi * bw)
-                        pygame.draw.rect(screen, COLOR_CYAN, (bx, sp_y + sp_h - 5 - bh, max(2, int(bw) - 1), bh), border_radius=1)
+                        pygame.draw.rect(screen, spec_col, (bx, sp_y + sp_h - 5 - bh, max(2, int(bw) - 1), bh), border_radius=1)
 
-                # --- Right Main Area: 4 Simultaneous Parameter Faders ---
+                # --- Right Main Area: Clean Header + 4 Vertical Faders ---
                 active_cfg = next(s for s in SCENES if s["id"] == vis["scene_id"])
                 main_x = sidebar_x + sidebar_w + 16
                 main_w = width - main_x - 20
                 main_y = sidebar_y
                 main_h = sidebar_h
 
-                # Scene Title Banner
-                banner_h = 54
+                sel_idx = max(0, min(len(active_cfg["params"]) - 1, selected_param_idx))
+                sel_param = active_cfg["params"][sel_idx]
+                banner_h = 64
                 pygame.draw.rect(screen, COLOR_PANEL, (main_x, main_y, main_w, banner_h), border_radius=8)
                 pygame.draw.rect(screen, COLOR_BORDER, (main_x, main_y, main_w, banner_h), width=1, border_radius=8)
-                screen.blit(title_font.render(f"Scene {active_cfg['id']}: {active_cfg['name']}", True, COLOR_TEXT_PRIMARY), (main_x + 18, main_y + 8))
-                screen.blit(small_font.render(active_cfg["subtitle"], True, COLOR_TEXT_SECONDARY), (main_x + 18, main_y + 30))
+                screen.blit(title_font.render(active_cfg["name"], True, COLOR_TEXT_PRIMARY), (main_x + 18, main_y + 10))
+                spec_str = _format_param_specs(sel_param["key"], vis)
+                screen.blit(mini_font.render(spec_str, True, sel_param["color"]), (main_x + 18, main_y + 38))
 
                 # 4 Fader Channel Strips
                 f_area_y = main_y + banner_h + 14
@@ -1162,7 +1737,7 @@ def run_demo_ui():
                 for i, p_cfg in enumerate(active_cfg["params"]):
                     sx = main_x + i * (sw + gap)
                     sr = pygame.Rect(sx, f_area_y, sw, f_area_h)
-                    fr = pygame.Rect(sx + sw // 2 - 13, f_area_y + 68, 26, f_area_h - 134)
+                    fr = pygame.Rect(sx + sw // 2 - 13, f_area_y + 54, 26, f_area_h - 116)
                     strip_rects.append(sr)
                     fader_rects.append(fr)
 
@@ -1171,12 +1746,11 @@ def run_demo_ui():
                     val = vis["params"][key]
 
                     pygame.draw.rect(screen, COLOR_PANEL, sr, border_radius=10)
-                    pygame.draw.rect(screen, accent if active_drag_idx == i else COLOR_BORDER, sr, width=2 if active_drag_idx == i else 1, border_radius=10)
+                    is_selected_box = (active_drag_idx == i) or (sel_idx == i)
+                    pygame.draw.rect(screen, accent if is_selected_box else COLOR_BORDER, sr, width=2 if is_selected_box else 1, border_radius=10)
 
                     lbl_s = card_font.render(p_cfg["label"], True, accent)
-                    screen.blit(lbl_s, (sr.centerx - lbl_s.get_width() // 2, sr.y + 16))
-                    key_s = mini_font.render(f"param: {key}", True, COLOR_TEXT_MUTED)
-                    screen.blit(key_s, (sr.centerx - key_s.get_width() // 2, sr.y + 38))
+                    screen.blit(lbl_s, (sr.centerx - lbl_s.get_width() // 2, sr.y + 18))
 
                     # Track
                     track = pygame.Rect(fr.centerx - 4, fr.top, 8, fr.height)
@@ -1188,7 +1762,7 @@ def run_demo_ui():
                         pygame.draw.line(screen, COLOR_BORDER, (fr.right + 3, ty), (fr.right + 12, ty), 1)
 
                     # Fill (from center for bipolar params, from bottom for unipolar)
-                    is_bipolar = key in ("pan", "varispeed", "pitch", "speed")
+                    is_bipolar = key in ("pan", "varispeed", "pitch", "speed", "openness")
                     knob_y = fr.bottom - int(val * fr.height)
                     if is_bipolar:
                         mid_y = fr.top + fr.height // 2
@@ -1212,75 +1786,8 @@ def run_demo_ui():
                     rd_s = stat_font.render(rd_str, True, COLOR_TEXT_PRIMARY)
                     screen.blit(rd_s, (sr.centerx - rd_s.get_width() // 2, fr.bottom + 18))
 
-            else:
-                # ==============================================================
-                # MULTIPLE PEOPLE MODE: 3 Synchronized Stem Faders (Stems_WaterSigns)
-                # ==============================================================
-                n_stems = len(engine.stems_data)
-                banner_rect = pygame.Rect(20, sidebar_y, width - 40, 54)
-                pygame.draw.rect(screen, COLOR_PANEL, banner_rect, border_radius=8)
-                pygame.draw.rect(screen, COLOR_BORDER, banner_rect, width=1, border_radius=8)
-                screen.blit(title_font.render("Multiple People  ·  Stems_WaterSigns", True, COLOR_TEXT_PRIMARY), (38, sidebar_y + 8))
-                screen.blit(small_font.render(f"{n_stems} synchronized stems on one shared loop — each person controls one layer", True, COLOR_TEXT_SECONDARY), (38, sidebar_y + 30))
-
-                f_area_y = sidebar_y + 68
-                f_area_h = sidebar_h - 68
-                sw = 250
-                gap = 28
-                start_x = (width - (n_stems * sw + (n_stems - 1) * gap)) // 2
-
-                for i in range(n_stems):
-                    sx = start_x + i * (sw + gap)
-                    sr = pygame.Rect(sx, f_area_y, sw, f_area_h)
-                    fr = pygame.Rect(sx + 82, f_area_y + 72, 26, f_area_h - 134)
-                    strip_rects.append(sr)
-                    fader_rects.append(fr)
-
-                    accent = STEM_COLORS[i % len(STEM_COLORS)]
-                    lvl = vis["stem_levels"][i]
-
-                    pygame.draw.rect(screen, COLOR_PANEL, sr, border_radius=10)
-                    pygame.draw.rect(screen, accent if active_drag_idx == i else COLOR_BORDER, sr, width=2 if active_drag_idx == i else 1, border_radius=10)
-
-                    t_s = card_font.render(f"Person {i + 1}  (Stem {i + 1})", True, accent if lvl > 0.0 else COLOR_TEXT_MUTED)
-                    screen.blit(t_s, (sr.centerx - t_s.get_width() // 2, sr.y + 16))
-                    raw_n = engine.stem_names[i]
-                    disp_n = raw_n if len(raw_n) <= 26 else "..." + raw_n[-23:]
-                    n_s = mini_font.render(disp_n, True, COLOR_TEXT_SECONDARY)
-                    screen.blit(n_s, (sr.centerx - n_s.get_width() // 2, sr.y + 40))
-
-                    # Track
-                    track = pygame.Rect(fr.centerx - 4, fr.top, 8, fr.height)
-                    pygame.draw.rect(screen, COLOR_PANEL_INNER, track, border_radius=4)
-                    pygame.draw.rect(screen, COLOR_BORDER, track, width=1, border_radius=4)
-                    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-                        ty = fr.bottom - int(frac * fr.height)
-                        pygame.draw.line(screen, COLOR_BORDER, (fr.left - 12, ty), (fr.left - 3, ty), 1)
-
-                    fh = int(lvl * fr.height)
-                    if fh > 1:
-                        pygame.draw.rect(screen, accent, (track.x, fr.bottom - fh, track.w, fh), border_radius=4)
-
-                    knob_y = fr.bottom - int(lvl * fr.height)
-                    knob = pygame.Rect(fr.centerx - 20, knob_y - 9, 40, 18)
-                    pygame.draw.rect(screen, (36, 46, 68), knob, border_radius=5)
-                    pygame.draw.rect(screen, accent if lvl > 0.0 else COLOR_TEXT_MUTED, knob, width=2, border_radius=5)
-                    pygame.draw.line(screen, COLOR_TEXT_PRIMARY, (knob.x + 8, knob_y), (knob.right - 8, knob_y), 2)
-
-                    # Live VU Meter
-                    vu = pygame.Rect(fr.right + 36, fr.top, 16, fr.height)
-                    pygame.draw.rect(screen, COLOR_PANEL_INNER, vu, border_radius=4)
-                    pygame.draw.rect(screen, COLOR_BORDER, vu, width=1, border_radius=4)
-                    vu_h = int(min(1.0, math.sqrt(smooth_stem_peaks[i] * 1.6)) * (vu.height - 4))
-                    if vu_h > 1:
-                        vu_col = COLOR_RED if smooth_stem_peaks[i] > 0.85 else accent
-                        pygame.draw.rect(screen, vu_col, (vu.x + 2, vu.bottom - 2 - vu_h, vu.w - 4, vu_h), border_radius=3)
-
-                    pct_s = stat_font.render(f"{int(round(lvl * 100)):3d}%", True, COLOR_TEXT_PRIMARY if lvl > 0.0 else COLOR_TEXT_MUTED)
-                    screen.blit(pct_s, (sr.centerx - pct_s.get_width() // 2, fr.bottom + 18))
-
             # Footer
-            foot_txt = "Drag faders or scroll wheel  |  Tab: Single / Multiple  |  1-3 / Space: Scene  |  R: Reset  |  Esc: Quit"
+            foot_txt = "Drag faders or scroll wheel  |  Click box for specs  |  I: Idle  |  R: Reset  |  Esc: Quit"
             f_s = mini_font.render(foot_txt, True, COLOR_TEXT_MUTED)
             screen.blit(f_s, ((width - f_s.get_width()) // 2, height - 26))
 
@@ -1330,14 +1837,31 @@ def main():
         assert not np.isnan(out).any() and float(np.max(np.abs(out))) > 0.005
         print("  Scene 3 (Techno: lowpass, reverb, decoupled pitch & speed) -> OK")
 
-        # Multiple People: Stems_WaterSigns (3 synced stems)
+        # Scenes 4-6: Funky Stems 1-3 (volume, res_lowpass, pingpong, Box-to-Big-Room openness)
+        for ws_id in (4, 5, 6):
+            eng.set_scene(ws_id)
+            eng._playhead = eng.total_frames // 2
+            eng.set_params({"volume": 0.9, "res_lowpass": 0.6, "pingpong": 0.5})
+            eng.update_openness(0.0)
+            for _ in range(15):
+                eng._audio_callback(out, frames, None, None)
+            assert not np.isnan(out).any() and float(np.max(np.abs(out))) > 0.001
+            eng.update_openness(1.0)
+            for _ in range(15):
+                eng._audio_callback(out, frames, None, None)
+            assert not np.isnan(out).any() and float(np.max(np.abs(out))) > 0.001
+            print(f"  Scene {ws_id} (Funky Stem {ws_id - 3}: volume, res_lowpass, pingpong, Box->Big Room) -> OK")
+
+        # Multiple People: 3 synced Funky Stems with independent 4-effect strips
         eng.set_top_mode("multiple")
         eng._stems_playhead = eng.stems_total_frames // 2
-        eng.set_params({"stem_1": 1.0, "stem_2": 0.5, "stem_3": 0.0})
+        eng.set_stem_params(0, {"volume": 1.0, "res_lowpass": 0.4, "pingpong": 0.5, "openness": 0.1})
+        eng.set_stem_params(1, {"volume": 0.8, "res_lowpass": 0.8, "pingpong": 0.0, "openness": 0.5})
+        eng.set_stem_params(2, {"volume": 0.7, "res_lowpass": 1.0, "pingpong": 0.6, "openness": 0.95})
         for _ in range(15):
             eng._audio_callback(out, frames, None, None)
         assert not np.isnan(out).any() and float(np.max(np.abs(out))) > 0.005
-        print("  Multiple People (Stems_WaterSigns: 3 synced stems) -> OK")
+        print("  Multiple People (3 synced Funky Stems x 4 independent FX strips) -> OK")
 
         print("[Verification PASSED] All Single & Multiple People demo modes verified cleanly!")
         return

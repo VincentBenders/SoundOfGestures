@@ -23,11 +23,23 @@ Data Contract
     * Multiple people: a list of per-person dicts (up to 3 people), each with
       at least {"wrist_height": 0.0..1.0}.
 
-- Audio side (`DemoSoundEngine.set_params`) receives normalized floats in [0.0, 1.0]:
-    * Scene 1 (DreamyDrone):   lowpass, flutter, pan, sh_speed
-    * Scene 2 (DarkCinematic): lowpass, flutter, pan, varispeed
-    * Scene 3 (Techno):        lowpass, reverb, pitch, speed
-    * Multiple People:         stem_1, stem_2, stem_3
+- Audio side (`audio_engine.DemoSoundEngine`) receives normalized floats in [0.0, 1.0]:
+    * ACTIVE DEMO — Funky Stems (3 synced stems: index 0, 1, 2):
+        - Per-stem 4 effects via `engine.set_stem_params(stem_idx, {...})`:
+            1. `volume`      : 0.0 (mute) -> 1.0 (full)
+            2. `res_lowpass` : 0.0 (80 Hz) -> 1.0 (8 kHz open; bold Q=7.0 resonance below 99%)
+            3. `pingpong`    : 0.0 (OFF) -> 1.0 (fixed 240 ms double-time @ 125 BPM; fader = feedback 0.00-0.78)
+            4. `openness`    : 0.0 (Small Box / Mono / Boxy EQ) <-> 0.50 (Neutral untouched) <-> 1.0 (Big Hall / Wide)
+        - Per-stem presence state via `engine.set_stem_state(stem_idx, state)`:
+            * `"active"` : stem follows its 4 live parameters above
+            * `"idle"` / `"empty"` : audio_engine smoothly blends into soft breathing glow (260-370 Hz, ~24% vol)
+        - New-player arrival event via `engine.trigger_stem_welcome(stem_idx)`:
+            * Clean ~0.9s Welcome Volume Swell on that stem (+ subtle 22% spotlight duck on the other 2 stems)
+
+    * ARCHIVE (Legacy Single-Person Scenes 1-3 via `engine.set_params({...})`):
+        - Scene 1 (DreamyDrone):   lowpass, flutter, pan, sh_speed
+        - Scene 2 (DarkCinematic): lowpass, flutter, pan, varispeed
+        - Scene 3 (Techno):        lowpass, reverb, pitch, speed
 """
 
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -138,8 +150,54 @@ SINGLE_MAPPINGS: Dict[str, Dict[str, Dict[str, Any]]] = {
     },
 }
 
-# Multiple People Mode (Stems_WaterSigns):
-# Person 1, 2, 3 each act as a direct volume fader via wrist height (down = 0.0, up = 1.0).
+# ==============================================================================
+# ACTIVE DEMO — FUNKY STEMS (3 Synced Stems x 4 Effects + Idle & Welcome States)
+# ==============================================================================
+# Ready-to-wire layout of all audio parts exposed by `audio_engine.py`.
+# Replace `"source"` with whichever pose_tracker.py feature you choose for each effect!
+#
+# Audio engine hooks to call per stem (stem_idx = 0, 1, 2):
+#   - engine.set_stem_params(stem_idx, {"volume", "res_lowpass", "pingpong", "openness"})
+#   - engine.set_stem_state(stem_idx, "active" | "idle")
+#   - engine.trigger_stem_welcome(stem_idx)   # when a new person enters that zone
+
+FUNKY_STEM_AUDIO_PARTS: Dict[str, Any] = {
+    "num_stems": 3,
+    "zone_mode": "DYNAMIC",        # "FIXED" or "DYNAMIC" (tethered multi-person zones)
+    "idle_timeout_s": 1.8,         # seconds of stillness before calling set_stem_state(i, "idle")
+    "per_stem_params": {
+        # 1. Stem Volume (0.0 mute -> 1.0 full)
+        "volume": {
+            "source": "wrist_height",   # TODO: finalize tracking feature
+            "in_min": 0.05,
+            "in_max": 0.95,
+            "default": 0.85,
+        },
+        # 2. Bold Singing Resonant Low-Pass (80 Hz - 8 kHz, Q=7.0 below 99%, bypassed at 1.0)
+        "res_lowpass": {
+            "source": "arm_span",       # TODO: finalize tracking feature
+            "in_min": 0.10,
+            "in_max": 0.90,
+            "default": 1.0,
+        },
+        # 3. Fixed Double-Time Ping-Pong Delay (240 ms @ 125 BPM; 0.0 OFF -> 1.0 feedback 0.78)
+        "pingpong": {
+            "source": None,             # TODO: pick tracking feature (e.g. "speed", "hip_bounce", "sharpness")
+            "in_min": 0.10,
+            "in_max": 0.90,
+            "default": 0.0,
+        },
+        # 4. Bipolar Box-to-Big-Room Spatializer (0.0 Small Box <-> 0.50 Neutral <-> 1.0 Big Hall)
+        "openness": {
+            "source": None,             # TODO: pick tracking feature (e.g. "distance", "body_height", "hand_distance")
+            "in_min": 0.0,
+            "in_max": 1.0,
+            "default": 0.50,
+        },
+    },
+}
+
+# Legacy Multiple People Mode (simple volume-only fallback currently used by gesture_of_sound.py):
 MULTIPLE_MAPPING: Dict[str, Any] = {
     "num_stems": 3,
     "source": "wrist_height",
