@@ -21,6 +21,7 @@ import numpy as np
 from bridge import SCENE_ID_TO_NAME, SoundMapper
 from pose_tracker import (
     MIN_VISIBILITY,
+    POSE_CONNECTIONS,
     MultiPersonTracker,
     PoseFeatureExtractor,
     _make_synthetic_pose,
@@ -29,9 +30,9 @@ from audio_engine import DemoSoundEngine
 
 
 SCENE_CONTROLS = {
-    1: ("DreamyDrone", "hand_dist: lowpass  speed: flutter  X: pan"),
-    2: ("DarkCinematic", "hand_dist: lowpass  speed: flutter  X: pan  wrists: varispeed"),
-    3: ("Techno", "arms: lowpass  dist: reverb  wrists: pitch & speed"),
+    1: ("DreamyDrone", "arms: lowpass  leg: beeps  speed: flutter"),
+    2: ("DarkCinematic", "arms: lowpass  leg: flutter  hands: varispeed"),
+    3: ("Techno", "arms: lowpass  leg: reverb  hands: pitch/speed"),
 }
 
 
@@ -47,10 +48,26 @@ def draw_skeleton(frame, landmarks) -> None:
     if landmarks is None:
         return
     h, w = frame.shape[:2]
-    for lm in landmarks:
-        if lm.visibility is not None and lm.visibility < MIN_VISIBILITY:
-            continue
-        cv2.circle(frame, (int((1.0 - lm.x) * w), int(lm.y * h)), 3, (0, 255, 255), -1)
+    pts = {
+        i: (int((1.0 - lm.x) * w), int(lm.y * h))
+        for i, lm in enumerate(landmarks)
+        if i >= 11 and (lm.visibility is None or lm.visibility >= MIN_VISIBILITY)
+    }
+    for c in POSE_CONNECTIONS:
+        if c.start in pts and c.end in pts:
+            cv2.line(frame, pts[c.start], pts[c.end], (0, 255, 0), 3)
+    for p in pts.values():
+        cv2.circle(frame, p, 5, (0, 255, 255), -1)
+
+
+def draw_meters(frame, features, x: int, y: int) -> None:
+    """Small live bars so you can see which movement is registering."""
+    for row, (label, key) in enumerate((("arm up", "arm_raise"), ("arms out", "arm_span"),
+                                        ("leg up", "leg_raise"), ("speed", "speed"))):
+        yy = y + row * 18
+        _text(frame, label, (x, yy), 0.45, (255, 255, 255), 1)
+        cv2.rectangle(frame, (x + 75, yy - 9), (x + 175, yy), (90, 90, 90), 1)
+        cv2.rectangle(frame, (x + 75, yy - 9), (x + 75 + int(100 * features[key]), yy), (0, 255, 255), -1)
 
 
 def draw_overlay(
@@ -64,32 +81,25 @@ def draw_overlay(
     is_multi = engine.top_mode == "multiple"
 
     if is_multi:
+        for z in range(3):
+            if z:
+                cv2.line(frame, (z * w // 3, 70), (z * w // 3, h - 140), (255, 220, 0), 2)
+            _text(frame, f"STEM {z + 1}", (z * w // 3 + 10, 90), 0.6, (255, 220, 0))
         if not people:
-            _text(frame, "No person detected (stems muted)", (10, 30), 0.6, (0, 0, 255))
+            _text(frame, "No person detected (stems idle)", (10, 30), 0.6, (0, 0, 255))
         else:
             for i, person in enumerate(people[:3]):
-                x0, y0, x1, y1 = person["rect"]
-                p0 = (int(x0 * w), int(y0 * h))
-                p1 = (int(x1 * w), int(y1 * h))
-                center = ((p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2)
-                cv2.rectangle(frame, p0, p1, (0, 255, 0), 2)
-                cv2.circle(frame, center, 8, (0, 255, 0), -1)
-                _text(frame, f"person {i + 1}", (p0[0], max(15, p0[1] - 8)), 0.55, (0, 255, 0))
+                x0, y0 = person["rect"][:2]
+                px, py = int(x0 * w), int(y0 * h)
+                _text(frame, f"stem {person['features'].get('stem', i) + 1}", (px, max(15, py - 8)), 0.55, (0, 255, 0))
+                draw_meters(frame, person["features"], 10 + i * 200, h - 120)
             _text(frame, f"Detected: {len(people)}/3 people", (10, 30), 0.7, (0, 255, 0))
-        _text(frame, "Mode 4: Multiple People  (wrist height -> stem 1-3)", (10, 60), 0.65, (255, 220, 0))
+        _text(frame, "Mode 4: Multiple People  (arm up: louder  arms out: bright  leg: echo)", (10, 60), 0.65, (255, 220, 0))
     else:
         if primary is None:
             _text(frame, "No person detected (holding last value)", (10, 30), 0.6, (0, 0, 255))
         else:
-            x0, y0, x1, y1 = primary["rect"]
-            p0 = (int(x0 * w), int(y0 * h))
-            p1 = (int(x1 * w), int(y1 * h))
-            center = ((p0[0] + p1[0]) // 2, (p0[1] + p1[1]) // 2)
-            cv2.rectangle(frame, p0, p1, (0, 255, 0), 2)
-            cv2.circle(frame, center, 8, (0, 255, 0), -1)
-            _text(frame, "person", (p0[0], max(15, p0[1] - 8)), 0.55, (0, 255, 0))
-            feats = primary["features"]
-            _text(frame, f"X={feats['norm_x']:.2f}  Y={feats['body_height']:.2f}", (10, 30), 0.7, (0, 255, 0))
+            draw_meters(frame, primary["features"], 10, h - 120)
 
         name, controls = SCENE_CONTROLS[engine.scene_id]
         _text(frame, f"Scene {engine.scene_id}: {name}  ({controls})", (10, 60), 0.6, (255, 220, 0))
@@ -184,7 +194,7 @@ def main() -> None:
 
     tracker: Optional[MultiPersonTracker] = None
     muted = False
-    show_skeleton = False
+    show_skeleton = True
 
     try:
         tracker = MultiPersonTracker(camera_index=args.camera, max_poses=3)
@@ -196,6 +206,8 @@ def main() -> None:
 
             primary = tracker.pick_primary_person(people)
             if engine.top_mode == "multiple":
+                for p in people:
+                    p["features"]["zone_x"] = (p["rect"][0] + p["rect"][2]) / 2
                 mapper.apply_to_engine(engine, people_features=[p["features"] for p in people])
             elif primary is not None:
                 mapper.apply_to_engine(engine, features=primary["features"])

@@ -48,6 +48,8 @@ LEFT_WRIST = 15
 RIGHT_WRIST = 16
 LEFT_HIP = 23
 RIGHT_HIP = 24
+LEFT_KNEE = 25
+RIGHT_KNEE = 26
 LEFT_ANKLE = 27
 RIGHT_ANKLE = 28
 
@@ -56,6 +58,7 @@ SPEED_KEY_INDICES = (
     LEFT_WRIST, RIGHT_WRIST,
     LEFT_HIP, RIGHT_HIP,
     LEFT_ANKLE, RIGHT_ANKLE,
+    LEFT_KNEE, RIGHT_KNEE,
 )
 
 # Detection & calibration constants
@@ -79,6 +82,10 @@ IDLE_CALIB_FRAMES = 10          # initial still frames averaged to lock idle bas
 ARM_SPAN_RANGE = (0.35, 1.65)   # avg wrist-to-torso distance / torso_h
 SPEED_RANGE = (0.12, 1.55)      # normalized units / second
 BOUNCE_RANGE = (0.015, 0.14)    # vertical hip travel over rolling window
+
+ARM_RAISE_RANGE = (-0.8, 0.9)   # wrist above shoulder, in torso heights
+LEG_RAISE_RANGE = (0.12, 0.75)  # height gap between knees/ankles, in torso heights
+FASTEST_POINTS = 3              # speed follows the fastest points, so one limb counts
 
 HISTORY_SECONDS = 1.1           # rolling window for baseline & hip_bounce
 SPEED_WINDOW_SECONDS = 0.35     # shorter window for responsive speed
@@ -322,6 +329,25 @@ class PoseFeatureExtractor:
         else:
             arm_span = self._smoothed.get("arm_span", 0.5)
 
+        # Limb features. The higher arm / lifted leg wins, so one limb is enough.
+        raised = [
+            (landmarks[sh].y - landmarks[wr].y) / torso_h
+            for sh, wr in ((LEFT_SHOULDER, LEFT_WRIST), (RIGHT_SHOULDER, RIGHT_WRIST))
+            if torso_h is not None and vis(sh) and vis(wr)
+        ]
+        if raised:
+            arm_raise = self._ema("arm_raise", remap(max(raised), *ARM_RAISE_RANGE), alpha=0.5)
+        else:
+            arm_raise = self._smoothed.get("arm_raise", 0.0)
+
+        gaps = [
+            abs(landmarks[a].y - landmarks[b].y) / torso_h
+            for a, b in ((LEFT_KNEE, RIGHT_KNEE), (LEFT_ANKLE, RIGHT_ANKLE))
+            if torso_h is not None and vis(a) and vis(b)
+        ]
+        # Legs out of view fall back to 0 so an effect never stays stuck on
+        leg_raise = self._ema("leg_raise", remap(max(gaps, default=0.0), *LEG_RAISE_RANGE), alpha=0.5)
+
         # --- Temporal features (speed, sharpness, hip_bounce) ---
         key_pts: Dict[int, Tuple[float, float]] = {
             idx: (landmarks[idx].x, landmarks[idx].y)
@@ -341,10 +367,12 @@ class PoseFeatureExtractor:
             if dt > 1e-4:
                 common = [i for i in key_pts if i in prev_pts]
                 if common:
-                    disp = sum(
-                        math.hypot(key_pts[i][0] - prev_pts[i][0], key_pts[i][1] - prev_pts[i][1])
-                        for i in common
-                    ) / len(common)
+                    moves = sorted(
+                        (math.hypot(key_pts[i][0] - prev_pts[i][0], key_pts[i][1] - prev_pts[i][1])
+                         for i in common),
+                        reverse=True,
+                    )[:FASTEST_POINTS]
+                    disp = sum(moves) / len(moves)
                     inst_speed = disp / dt
                     self._speed_samples.append((now, inst_speed))
 
@@ -406,6 +434,8 @@ class PoseFeatureExtractor:
             "wrist_height": wrist_height,
             "wrist_height_rel": wrist_height_rel,
             "arm_span": arm_span,
+            "arm_raise": arm_raise,
+            "leg_raise": leg_raise,
             "speed": speed,
             "sharpness": sharpness,
             "hip_bounce": hip_bounce,
@@ -546,6 +576,9 @@ def _make_synthetic_pose(
     # Hips
     lms[LEFT_HIP] = _LM(cx + shoulder_w * 0.35, hip_y)
     lms[RIGHT_HIP] = _LM(cx - shoulder_w * 0.35, hip_y)
+    # Knees
+    lms[LEFT_KNEE] = _LM(cx + shoulder_w * 0.32, hip_y + torso_h * 0.55)
+    lms[RIGHT_KNEE] = _LM(cx - shoulder_w * 0.32, hip_y + torso_h * 0.55)
     # Ankles
     lms[LEFT_ANKLE] = _LM(cx + shoulder_w * 0.30, ankle_y)
     lms[RIGHT_ANKLE] = _LM(cx - shoulder_w * 0.30, ankle_y)
@@ -563,7 +596,7 @@ if __name__ == "__main__":
     assert f_relaxed is not None
     expected_keys = {
         "norm_x", "distance", "body_height", "hand_distance",
-        "wrist_height", "wrist_height_rel", "arm_span", "speed", "sharpness", "hip_bounce",
+        "wrist_height", "wrist_height_rel", "arm_span", "arm_raise", "leg_raise", "speed", "sharpness", "hip_bounce",
     }
     assert set(f_relaxed.keys()) == expected_keys
     assert all(0.0 <= v <= 1.0 for v in f_relaxed.values())

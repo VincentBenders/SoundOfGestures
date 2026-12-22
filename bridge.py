@@ -42,6 +42,7 @@ Data Contract
         - Scene 3 (Techno):        lowpass, reverb, pitch, speed
 """
 
+import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 
@@ -60,7 +61,7 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 #
 # Available movement sources:
 #   "norm_x", "distance", "body_height", "hand_distance", "wrist_height",
-#   "arm_span", "speed", "sharpness", "hip_bounce"
+#   "arm_span", "arm_raise", "leg_raise", "speed", "sharpness", "hip_bounce"
 
 SCENE_ID_TO_NAME: Dict[int, str] = {
     1: "DreamyDrone",
@@ -70,11 +71,12 @@ SCENE_ID_TO_NAME: Dict[int, str] = {
 
 SINGLE_MAPPINGS: Dict[str, Dict[str, Dict[str, Any]]] = {
     "DreamyDrone": {
-        # Hands close together -> muffled (0.0); normal relaxed distance -> wide open (1.0)
+        # Arms tucked in -> muffled; arms stretched out or up -> wide open
         "lowpass": {
-            "source": "hand_distance",
-            "in_min": 0.05,
-            "in_max": 0.35,
+            "source": "arm_span",
+            "in_min": 0.15,
+            "in_max": 0.80,
+            "out_min": 0.30,
             "default": 1.0,
         },
         # Still -> smooth drone (0.0); faster movement -> pulsing flutter (1.0)
@@ -89,29 +91,26 @@ SINGLE_MAPPINGS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "source": "norm_x",
             "default": 0.5,
         },
-        # Sharp bursts only: currently disabled (set "enabled": True to re-enable)
+        # Lift a leg -> beeps (higher leg = faster)
         "sh_speed": {
-            "source": "sharpness",
-            "gate": 0.45,
-            "in_max": 1.0,
+            "source": "leg_raise",
+            "gate": 0.25,
             "default": 0.0,
-            "enabled": False,
         },
     },
 
     "DarkCinematic": {
-        # Hands close together -> muffled (0.0); normal relaxed distance -> wide open (1.0)
+        # Arms tucked in -> muffled; arms stretched out or up -> wide open
         "lowpass": {
-            "source": "hand_distance",
-            "in_min": 0.05,
-            "in_max": 0.35,
+            "source": "arm_span",
+            "in_min": 0.15,
+            "in_max": 0.80,
+            "out_min": 0.30,
             "default": 1.0,
         },
-        # Still -> smooth (0.0); faster movement -> pulsing flutter (1.0)
+        # Lift a leg -> pulsing flutter
         "flutter": {
-            "source": "speed",
-            "in_min": 0.05,
-            "in_max": 0.85,
+            "source": "leg_raise",
             "default": 0.0,
         },
         # Horizontal position in frame -> stereo pan L <-> R
@@ -132,9 +131,9 @@ SINGLE_MAPPINGS: Dict[str, Dict[str, Dict[str, Any]]] = {
             "source": "arm_span",
             "default": 1.0,
         },
-        # Close to camera -> dry (0.0); far back -> big reverb (1.0)
+        # Lift a leg -> big reverb
         "reverb": {
-            "source": "distance",
+            "source": "leg_raise",
             "default": 0.0,
         },
         # Belly/90-deg-elbow relative wrist height -> pitch only (0.5 = original)
@@ -163,37 +162,18 @@ SINGLE_MAPPINGS: Dict[str, Dict[str, Dict[str, Any]]] = {
 
 FUNKY_STEM_AUDIO_PARTS: Dict[str, Any] = {
     "num_stems": 3,
-    "zone_mode": "DYNAMIC",        # "FIXED" or "DYNAMIC" (tethered multi-person zones)
+    "zone_mode": "FIXED",        # "FIXED" or "DYNAMIC" (tethered multi-person zones)
     # Idle state ("idle" vs "active") is supplied by tracking -> engine.set_stem_state(stem_idx, state)
     "per_stem_params": {
-        # 1. Stem Volume (0.0 mute -> 1.0 full)
-        "volume": {
-            "source": "wrist_height",   # TODO: finalize tracking feature
-            "in_min": 0.05,
-            "in_max": 0.95,
-            "default": 0.85,
-        },
-        # 2. Bold Singing Resonant Low-Pass (80 Hz - 8 kHz, Q=7.0 below 99%, bypassed at 1.0)
-        "res_lowpass": {
-            "source": "arm_span",       # TODO: finalize tracking feature
-            "in_min": 0.10,
-            "in_max": 0.90,
-            "default": 1.0,
-        },
-        # 3. Fixed Double-Time Ping-Pong Delay (240 ms @ 125 BPM; 0.0 OFF -> 1.0 feedback 0.78)
-        "pingpong": {
-            "source": None,             # TODO: pick tracking feature (e.g. "speed", "hip_bounce", "sharpness")
-            "in_min": 0.10,
-            "in_max": 0.90,
-            "default": 0.0,
-        },
-        # 4. Bipolar Box-to-Big-Room Spatializer (0.0 Small Box <-> 0.50 Neutral <-> 1.0 Big Hall)
-        "openness": {
-            "source": None,             # TODO: pick tracking feature (e.g. "distance", "body_height", "hand_distance")
-            "in_min": 0.0,
-            "in_max": 1.0,
-            "default": 0.50,
-        },
+        # Raise either arm -> louder
+        "volume":      {"source": "arm_raise",   "out_min": 0.35, "default": 0.6},
+        # Spread arms -> brighter
+        "res_lowpass": {"source": "arm_span",    "in_min": 0.15, "in_max": 0.80,
+                        "out_min": 0.40, "default": 1.0},
+        # Lift a leg -> echo
+        "pingpong":    {"source": "leg_raise",   "out_max": 0.85, "default": 0.0},
+        # Crouch -> small boxy room; jump / rise -> big hall
+        "openness":    {"source": "body_height", "default": 0.5},
     },
 }
 
@@ -205,6 +185,10 @@ MULTIPLE_MAPPING: Dict[str, Any] = {
     "in_max": 0.90,
     "absent_value": 0.0,  # mute stem when that person is not detected
 }
+
+
+PRESENCE_HOLD_S = 1.0  # ride out short tracking dropouts
+ZONE_MARGIN = 0.04     # how far past a zone line you step before switching
 
 
 # ==============================================================================
@@ -258,6 +242,8 @@ class SoundMapper:
     ):
         self.single_mappings = single_mappings if single_mappings is not None else SINGLE_MAPPINGS
         self.multiple_mapping = multiple_mapping if multiple_mapping is not None else MULTIPLE_MAPPING
+        self._last_seen: List[Optional[float]] = [None, None, None]
+        self._prev_zones: List[Any] = []  # (x, zone) of each person last frame
 
     def _resolve_scene_name(self, scene: Union[int, str]) -> str:
         if isinstance(scene, int):
@@ -309,6 +295,57 @@ class SoundMapper:
                 out[key] = absent
         return out
 
+    def _assign_zones(self, people: List[Dict[str, float]]) -> List[List[Dict[str, float]]]:
+        """Group people by screen third. Sets feats["stem"] to 0, 1 or 2."""
+        zones: List[List[Dict[str, float]]] = [[], [], []]
+        current = []
+        for i, feats in enumerate(people[:3]):
+            x = feats.get("zone_x", (i + 0.5) / 3)
+            zone = min(2, max(0, int(x * 3)))
+            if self._prev_zones:
+                px, pz = min(self._prev_zones, key=lambda p: abs(p[0] - x))
+                # Stay in the old zone while hovering near its edge
+                if abs(px - x) < 0.15 and pz / 3 - ZONE_MARGIN <= x <= (pz + 1) / 3 + ZONE_MARGIN:
+                    zone = pz
+            feats["stem"] = zone
+            zones[zone].append(feats)
+            current.append((x, zone))
+        self._prev_zones = current
+        return zones
+
+    def apply_stems(
+        self,
+        engine: Any,
+        people_features: Optional[Sequence[Optional[Dict[str, float]]]],
+    ) -> Dict[str, float]:
+        """Each screen zone plays one stem, controlled by whoever stands in it."""
+        zones = self._assign_zones([p for p in (people_features or []) if p])
+        rules = FUNKY_STEM_AUDIO_PARTS["per_stem_params"]
+        now = time.monotonic()
+        volumes: Dict[str, float] = {}
+        for i in range(3):
+            seen = self._last_seen[i]
+            recently = seen is not None and now - seen < PRESENCE_HOLD_S
+            volumes[f"stem_{i + 1}"] = 0.0
+            if zones[i]:
+                each = [
+                    {key: _shape_value(f[r["source"]], r) if r["source"] in f else r["default"]
+                     for key, r in rules.items()}
+                    for f in zones[i]
+                ]
+                # Sharing a zone: the strongest movement wins for each effect
+                params = {key: max(p[key] for p in each) for key in rules}
+                params["openness"] = max((p["openness"] for p in each), key=lambda v: abs(v - 0.5))
+                if not recently:
+                    engine.trigger_stem_welcome(i)
+                self._last_seen[i] = now
+                engine.set_stem_state(i, "active")
+                engine.set_stem_params(i, params)
+                volumes[f"stem_{i + 1}"] = params["volume"]
+            elif not recently:
+                engine.set_stem_state(i, "idle")
+        return volumes
+
     def apply_to_engine(
         self,
         engine: Any,
@@ -317,7 +354,7 @@ class SoundMapper:
     ) -> Dict[str, float]:
         """Compute mapped parameters for the engine's current mode and apply them."""
         if getattr(engine, "top_mode", "single") == "multiple":
-            mapped = self.map_multiple(people_features)
+            return self.apply_stems(engine, people_features)
         else:
             scene_id = getattr(engine, "scene_id", 1)
             mapped = self.map_single(scene_id, features)
@@ -334,33 +371,33 @@ if __name__ == "__main__":
 
     # 1. DreamyDrone: relaxed stance (hand_distance=0.40, smooth sharpness=0.20)
     dd_relaxed = mapper.map_single("DreamyDrone", {
-        "hand_distance": 0.40, "speed": 0.0, "norm_x": 0.5, "sharpness": 0.20,
+        "arm_span": 0.90, "speed": 0.0, "norm_x": 0.5, "sharpness": 0.20,
     })
     assert dd_relaxed["lowpass"] == 1.0, f"Expected open lowpass, got {dd_relaxed}"
     assert dd_relaxed["sh_speed"] == 0.0, f"Expected gated S&H=0, got {dd_relaxed}"
 
     # DreamyDrone: hands close together + sharp burst
     dd_active = mapper.map_single(1, {
-        "hand_distance": 0.05, "speed": 0.85, "norm_x": 0.2, "sharpness": 0.85,
+        "arm_span": 0.15, "speed": 0.85, "norm_x": 0.2, "sharpness": 0.85,
     })
-    assert dd_active["lowpass"] == 0.0
+    assert abs(dd_active["lowpass"] - 0.3) < 1e-6
     assert dd_active["flutter"] == 1.0
     assert dd_active["sh_speed"] == 0.0
 
     # 2. DarkCinematic
     dc = mapper.map_single(2, {
-        "hand_distance": 0.20, "speed": 0.45, "norm_x": 0.8, "wrist_height_rel": 0.25,
+        "arm_span": 0.475, "speed": 0.45, "norm_x": 0.8, "wrist_height_rel": 0.25,
     })
-    assert 0.4 < dc["lowpass"] < 0.6
+    assert 0.6 < dc["lowpass"] < 0.7
     assert dc["varispeed"] == 0.25
 
     # 3. Techno (belly wrist_height_rel=0.5 -> 0.5 neutral pitch & 1.0x speed)
     tech_idle = mapper.map_single(3, {
-        "arm_span": 0.7, "distance": 0.6, "wrist_height_rel": 0.5,
+        "arm_span": 0.7, "leg_raise": 0.6, "wrist_height_rel": 0.5,
     })
     assert tech_idle == {"lowpass": 0.7, "reverb": 0.6, "pitch": 0.5, "speed": 0.5}
     tech = mapper.map_single(3, {
-        "arm_span": 0.7, "distance": 0.6, "wrist_height_rel": 0.8,
+        "arm_span": 0.7, "leg_raise": 0.6, "wrist_height_rel": 0.8,
     })
     assert tech == {"lowpass": 0.7, "reverb": 0.6, "pitch": 0.8, "speed": 0.8}
 
